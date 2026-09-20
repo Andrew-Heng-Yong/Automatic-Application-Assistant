@@ -1,8 +1,7 @@
-pyautogui
-opencv-python
-pillow
-keyboard
-pyperclip
-reportlab
-google-genai
-pyside6
+openai-agents>=0.22.3,<1
+pydantic>=2.10,<3
+pyside6>=6.8,<7
+pillow>=11,<13
+reportlab>=4.2,<5
+pytest>=8.3,<10
+ruff>=0.12,<1

@@ -1,0 +1,16 @@
+{
+  "schema_version": 1,
+  "preferred_locations": ["Waterloo", "Kitchener", "Toronto", "Mississauga", "Markham", "Remote"],
+  "allowed_locations": ["Ontario"],
+  "excluded_locations": [],
+  "maximum_distance_km": null,
+  "prefer_remote": true,
+  "prefer_hybrid": true,
+  "preferred_role_keywords": ["software", "algorithm", "robotics", "computer vision", "data", "optimization", "machine learning"],
+  "preferred_role_categories": ["Software Engineering", "Robotics Software", "Data Science"],
+  "excluded_role_keywords": ["sales", "unpaid"],
+  "allowed_work_term_months": [4, 8],
+  "auto_skip_below": 50,
+  "show_for_review_above": 70,
+  "generate_cover_letters": true
+}

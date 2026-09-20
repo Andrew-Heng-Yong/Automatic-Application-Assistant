@@ -1,744 +1,1316 @@
 from __future__ import annotations
 
-import threading
-from pathlib import Path
+import os
+import re
+import sys
+import time
+from collections.abc import Callable
+from datetime import datetime
 from typing import Any
 
-from PySide6.QtWidgets import QMainWindow, QMessageBox, QTableWidgetItem
-from PySide6.QtCore import QTimer, Signal, QThread, QObject
-
-from ui_main_window import Ui_MainWindow
-from config_manager import load_json, save_json
-import backend.core.automation as automation
-from backend.core.helpers import set_log_sink, log as helpers_log
-# include pause APIs from state_handler
-from backend.core.state_handler import (
-    request_stop,
-    clear_stop,
-    is_stop_requested,
-    request_pause,
-    clear_pause,
-    is_pause_requested,
+from PySide6.QtCore import QObject, Qt, QThread, QTimer, QUrl, Signal, Slot
+from PySide6.QtGui import QCloseEvent, QDesktopServices
+from PySide6.QtWidgets import (
+    QApplication,
+    QCheckBox,
+    QComboBox,
+    QDialog,
+    QDialogButtonBox,
+    QFileDialog,
+    QFormLayout,
+    QHBoxLayout,
+    QHeaderView,
+    QLabel,
+    QLineEdit,
+    QMainWindow,
+    QMessageBox,
+    QPlainTextEdit,
+    QPushButton,
+    QSpinBox,
+    QSplitter,
+    QTableWidget,
+    QTableWidgetItem,
+    QTabWidget,
+    QVBoxLayout,
+    QWidget,
 )
 
-from overlay_window import OverlayWindow
-from popup_editor import PopupEditorDialog
+from agent_monitor import AgentMonitor
+from backend.agents import AgentStoppedError, JobApplicationSystem, RunUpdate
+from backend.cover_letters import CoverLetterService
+from backend.discovery import import_job, parse_waterlooworks_text
+from backend.documents import DocumentManager
+from backend.domain import (
+    ApplicationStatus,
+    ApprovalPolicy,
+    CandidateProfile,
+    DocumentLibrary,
+    DocumentMetadata,
+    JobPreferences,
+    QuestionKind,
+)
+from backend.errors import present_agent_error
+from backend.preferences import save_preferences
+from backend.profile import save_profile
+from backend.repository import ApplicationRepository
+from backend.secrets import current_api_key, save_api_key
+from backend.settings import load_settings, save_settings
+from backend.workflow_knowledge import WorkflowKnowledgeStore
+from workflow_knowledge_editor import WorkflowKnowledgeEditor
 
-BASE_DIR = Path(__file__).resolve().parent
+MODEL_CHOICES = (
+    ("GPT-5.6 Luna", "gpt-5.6-luna"),
+    ("GPT-5.6 Terra", "gpt-5.6-terra"),
+    ("GPT-5.6 Sol", "gpt-5.6-sol"),
+    ("GPT-6 Astra", "gpt-6-astra"),
+)
+MODEL_ALIASES = {"gpt-5.6": "gpt-5.6-sol"}
 
 
-# Worker that runs automation.main() inside a QThread and reports finished/errors
-class AutomationWorker(QObject):
-    finished = Signal()
-    error = Signal(str)
+class TaskWorker(QObject):
+    finished = Signal(object, str)
+    failed = Signal(object, str)
 
+    def __init__(self, task: Callable[[], Any], job_id: str):
+        super().__init__()
+        self.task = task
+        self.job_id = job_id
+
+    @Slot()
     def run(self) -> None:
         try:
-            automation.main()
-        except Exception as e:
-            try:
-                self.error.emit(str(e))
-            except Exception:
-                pass
-        finally:
-            try:
-                self.finished.emit()
-            except Exception:
-                pass
+            self.finished.emit(self.task(), self.job_id)
+        except Exception as exc:
+            self.failed.emit(exc, self.job_id)
+
+
+class JobImportDialog(QDialog):
+    def __init__(self, parent: QWidget | None = None):
+        super().__init__(parent)
+        self.setWindowTitle("Import job")
+        self.resize(720, 620)
+        layout = QFormLayout(self)
+        self.employer = QLineEdit()
+        self.title = QLineEdit()
+        self.location = QLineEdit()
+        self.url = QLineEdit()
+        self.posting = QPlainTextEdit()
+        self.posting.setPlaceholderText("Paste the complete WaterlooWorks posting text here…")
+        layout.addRow("Employer (optional)", self.employer)
+        layout.addRow("Role (optional)", self.title)
+        layout.addRow("Location (optional)", self.location)
+        layout.addRow("Application URL", self.url)
+        layout.addRow("Posting text", self.posting)
+        buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addRow(buttons)
 
 
 class MainWindow(QMainWindow):
-    # Signal used to safely deliver log messages from other threads
-    log_signal = Signal(str)
+    agent_status = Signal(str)
+    agent_activity = Signal(str)
 
-    def __init__(self, parent=None) -> None:
+    def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        self.ui = Ui_MainWindow()
-        self.ui.setupUi(self)
+        self.setWindowTitle("WaterlooWorks Computer Use Agent")
+        self.resize(1480, 900)
+        self.settings = load_settings()
+        self.repository = ApplicationRepository(self.settings.resolve(self.settings.database_path))
+        self.system = JobApplicationSystem(self.settings, self.repository)
+        self._thread: QThread | None = None
+        self._worker: TaskWorker | None = None
+        self._skip_after_stop = ""
+        self._close_after_stop = False
+        self._build_ui()
+        self.monitor = AgentMonitor(self)
+        self.monitor.stop_requested.connect(self.stop_agent)
+        self.monitor.pause_requested.connect(self.pause_agent)
+        self.monitor.skip_requested.connect(self.skip_current_agent)
+        self.monitor.run_requested.connect(self.run_from_monitor)
+        self.agent_status.connect(self._agent_status_changed)
+        self.agent_activity.connect(self.log)
+        self._load_settings_widgets()
+        self.refresh_jobs()
+        if not os.environ.get("OPENAI_API_KEY"):
+            self.log(
+                "OPENAI_API_KEY is not set. Local review works; agent analysis and Computer Use require it."
+            )
 
-        # Register UI log sink before other initialization so helpers.log() messages
-        # will be delivered to the UI via the signal.
-        self.log_signal.connect(self.log_message)
-        set_log_sink(self.handle_external_log)
+    def _build_ui(self) -> None:
+        self.tabs = QTabWidget()
+        self.setCentralWidget(self.tabs)
+        self._build_jobs_tab()
+        self._build_progress_tab()
+        self._build_profile_tab()
+        self._build_documents_tab()
+        self._build_preferences_tab()
+        self._build_cover_tab()
+        self._build_knowledge_tab()
+        self._build_settings_tab()
+        self._build_activity_tab()
 
-        # Internal state
-        self._app_config_path = BASE_DIR / "app_config.json"
-        self._gemini_config_path = BASE_DIR / "gemini_config.json"
-        self._original_resume_catalog: list[dict[str, Any]] | None = None
-        # Automation thread/worker state
-        self.automation_thread: QThread | None = None
-        self.automation_worker: AutomationWorker | None = None
-        self.automation_running: bool = False
-        # Overlay instance
-        self.overlay_window: OverlayWindow | None = None
+    def _build_jobs_tab(self) -> None:
+        tab = QWidget()
+        layout = QVBoxLayout(tab)
+        intro = QLabel(
+            "Computer Use visually discovers and applies in the current authenticated browser. "
+            "Program code owns factual profiles, scoring, files, cover letters, approvals, and persistence."
+        )
+        intro.setWordWrap(True)
+        layout.addWidget(intro)
+        actions = QHBoxLayout()
+        self.discover_button = QPushButton("Start / Continue queue")
+        self.import_button = QPushButton("Import copied job")
+        self.analyze_button = QPushButton("Analyze")
+        self.apply_button = QPushButton("APPLY")
+        self.skip_button = QPushButton("SKIP")
+        self.delete_job_button = QPushButton("DELETE")
+        self.details_button = QPushButton("DETAILS")
+        self.resume_button = QPushButton("Answer / Submit / Resume")
+        self.retry_button = QPushButton("Retry current")
+        self.refresh_button = QPushButton("Refresh")
+        for button in self._job_buttons():
+            actions.addWidget(button)
+        actions.addStretch(1)
+        layout.addLayout(actions)
+        monitor_actions = QHBoxLayout()
+        self.stop_agent_button = QPushButton("Stop agent")
+        self.stop_agent_button.setEnabled(False)
+        self.stop_agent_button.clicked.connect(self.stop_agent)
+        self.show_monitor_button = QPushButton("Show monitor")
+        self.show_monitor_button.clicked.connect(self.show_monitor)
+        monitor_actions.addWidget(self.stop_agent_button)
+        monitor_actions.addWidget(self.show_monitor_button)
+        monitor_actions.addStretch()
+        layout.addLayout(monitor_actions)
+        splitter = QSplitter(Qt.Horizontal)
+        self.jobs_table = QTableWidget(0, 10)
+        self.jobs_table.setHorizontalHeaderLabels(
+            [
+                "Status",
+                "Company",
+                "Role",
+                "Location",
+                "Match",
+                "Matched",
+                "Missing",
+                "Cover letter",
+                "Resume",
+                "Support",
+            ]
+        )
+        self.jobs_table.setSelectionBehavior(QTableWidget.SelectRows)
+        self.jobs_table.setSelectionMode(QTableWidget.SingleSelection)
+        self.jobs_table.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.jobs_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
+        self.jobs_table.horizontalHeader().setStretchLastSection(True)
+        self.details = QPlainTextEdit()
+        self.details.setReadOnly(True)
+        splitter.addWidget(self.jobs_table)
+        splitter.addWidget(self.details)
+        splitter.setSizes([950, 500])
+        layout.addWidget(splitter, 1)
+        self.tabs.addTab(tab, "Job queue")
+        self.discover_button.clicked.connect(self.discover_jobs)
+        self.import_button.clicked.connect(self.import_job_dialog)
+        self.analyze_button.clicked.connect(self.analyze_selected)
+        self.apply_button.clicked.connect(self.apply_selected)
+        self.skip_button.clicked.connect(self.skip_selected)
+        self.delete_job_button.clicked.connect(self.delete_selected_job)
+        self.details_button.clicked.connect(self.show_selected_details)
+        self.resume_button.clicked.connect(self.resume_selected)
+        self.retry_button.clicked.connect(self.retry_current)
+        self.refresh_button.clicked.connect(self.refresh_jobs)
+        self.jobs_table.itemSelectionChanged.connect(self.show_selected_details)
 
-        # Connect buttons (existing)
-        # Wire Run -> start_automation (QThread worker) and Stop -> stop_automation
-        self.ui.button_load_app_config.clicked.connect(self.load_app_config)
-        self.ui.button_save_app_config.clicked.connect(self.save_app_config)
-        self.ui.button_load_gemini_config.clicked.connect(self.load_gemini_config)
-        self.ui.button_save_gemini_config.clicked.connect(self.save_gemini_config)
-        # Prefer generated names if present: self.ui.run, self.ui.pause, self.ui.resume, self.ui.stop
-        # Provide fallbacks to older widget names to remain compatible.
-        try:
-            self.ui.run.clicked.connect(self.start_automation)
-        except Exception:
-            try:
-                self.ui.button_run.clicked.connect(self.start_automation)
-            except Exception:
-                pass
+    def _build_progress_tab(self) -> None:
+        tab = QWidget()
+        layout = QVBoxLayout(tab)
+        self.progress_view = QPlainTextEdit()
+        self.progress_view.setReadOnly(True)
+        layout.addWidget(self.progress_view)
+        self.tabs.addTab(tab, "Application progress")
 
-        try:
-            self.ui.pause.clicked.connect(self.pause_automation)
-        except Exception:
-            try:
-                # generated UI may use 'Pause' or 'button_pause'
-                self.ui.Pause.clicked.connect(self.pause_automation)
-            except Exception:
-                try:
-                    self.ui.button_pause.clicked.connect(self.pause_automation)
-                except Exception:
-                    pass
+    def _build_profile_tab(self) -> None:
+        tab = QWidget()
+        layout = QVBoxLayout(tab)
+        self.screening_table = QTableWidget(0, 5)
+        self.screening_table.setHorizontalHeaderLabels(
+            ["Screening question", "Answer", "Approved", "Learned", "Notes"]
+        )
+        self._configure_edit_table(self.screening_table)
+        actions = QHBoxLayout()
+        add_screening = QPushButton("Add screening answer")
+        delete_screening = QPushButton("Delete selected")
+        self.save_profile_button = QPushButton("Save pre-screening answers")
+        actions.addWidget(add_screening)
+        actions.addWidget(delete_screening)
+        actions.addStretch(1)
+        actions.addWidget(self.save_profile_button)
+        layout.addWidget(self.screening_table)
+        layout.addLayout(actions)
+        add_screening.clicked.connect(lambda: self._append_screening_row())
+        delete_screening.clicked.connect(lambda: self._delete_selected_row(self.screening_table))
+        self.save_profile_button.clicked.connect(self.save_profile_from_ui)
+        self.tabs.addTab(tab, "Pre-screening answers")
 
-        try:
-            self.ui.resume.clicked.connect(self.resume_automation)
-        except Exception:
-            try:
-                self.ui.Resume.clicked.connect(self.resume_automation)
-            except Exception:
-                try:
-                    self.ui.button_resume.clicked.connect(self.resume_automation)
-                except Exception:
-                    pass
+    def _build_documents_tab(self) -> None:
+        tab = QWidget()
+        layout = QVBoxLayout(tab)
+        layout.addWidget(
+            QLabel(
+                "Link each local file to its exact name in WaterlooWorks. Resume files compete "
+                "for best match; Other files are attached only when relevant or required."
+            )
+        )
+        self.documents_table = QTableWidget(0, 6)
+        self.documents_table.setHorizontalHeaderLabels(
+            [
+                "Local filename",
+                "WaterlooWorks name",
+                "Category",
+                "Send policy",
+                "Tags",
+                "Active",
+            ]
+        )
+        self._configure_edit_table(self.documents_table)
+        actions = QHBoxLayout()
+        self.add_document_button = QPushButton("Add local file")
+        self.detect_documents_button = QPushButton("Auto-detect documents")
+        self.delete_document_button = QPushButton("Delete selected")
+        self.save_documents_button = QPushButton("Save document links")
+        actions.addWidget(self.add_document_button)
+        actions.addWidget(self.detect_documents_button)
+        actions.addWidget(self.delete_document_button)
+        actions.addStretch(1)
+        actions.addWidget(self.save_documents_button)
+        layout.addWidget(self.documents_table)
+        layout.addLayout(actions)
+        self.tabs.addTab(tab, "Documents")
+        self.add_document_button.clicked.connect(self.add_document_from_dialog)
+        self.detect_documents_button.clicked.connect(self.auto_detect_documents)
+        self.delete_document_button.clicked.connect(
+            lambda: self._delete_selected_row(self.documents_table)
+        )
+        self.save_documents_button.clicked.connect(self.save_documents_from_ui)
 
-        try:
-            self.ui.stop.clicked.connect(self.stop_automation)
-        except Exception:
-            try:
-                self.ui.button_stop.clicked.connect(self.stop_automation)
-            except Exception:
-                pass
+    def _build_preferences_tab(self) -> None:
+        tab = QWidget()
+        layout = QFormLayout(tab)
+        self.preferred_locations_edit = QLineEdit()
+        self.allowed_locations_edit = QLineEdit()
+        self.excluded_locations_edit = QLineEdit()
+        self.preferred_roles_edit = QLineEdit()
+        self.excluded_roles_edit = QLineEdit()
+        self.allowed_terms_edit = QLineEdit()
+        self.auto_skip_spin = QSpinBox()
+        self.auto_skip_spin.setRange(0, 100)
+        self.review_spin = QSpinBox()
+        self.review_spin.setRange(0, 100)
+        self.remote_check = QCheckBox("Prefer remote")
+        self.hybrid_check = QCheckBox("Prefer hybrid")
+        self.generate_cover_check = QCheckBox("Generate cover letters when required")
+        self.save_preferences_button = QPushButton("Validate and save preferences.json")
+        layout.addRow("Preferred locations", self.preferred_locations_edit)
+        layout.addRow("Allowed locations", self.allowed_locations_edit)
+        layout.addRow("Excluded locations", self.excluded_locations_edit)
+        layout.addRow("Preferred title/role words to open", self.preferred_roles_edit)
+        layout.addRow("Excluded title/role words to skip", self.excluded_roles_edit)
+        layout.addRow("Allowed work-term months", self.allowed_terms_edit)
+        layout.addRow("Auto-skip below", self.auto_skip_spin)
+        layout.addRow("Show for review above", self.review_spin)
+        layout.addRow(self.remote_check)
+        layout.addRow(self.hybrid_check)
+        layout.addRow(self.generate_cover_check)
+        layout.addRow(self.save_preferences_button)
+        self.tabs.addTab(tab, "Preferences")
+        self.save_preferences_button.clicked.connect(self.save_preferences_from_ui)
 
-        # Ensure initial button states: Run enabled, Pause/Resume/Stop disabled until running
-        try:
-            self.ui.run.setEnabled(True)
-        except Exception:
-            try:
-                self.ui.button_run.setEnabled(True)
-            except Exception:
-                pass
-        for w in ("pause", "Pause", "button_pause"):
-            try:
-                getattr(self.ui, w).setEnabled(False)
-            except Exception:
-                pass
-        for w in ("resume", "Resume", "button_resume"):
-            try:
-                getattr(self.ui, w).setEnabled(False)
-            except Exception:
-                pass
-        for w in ("stop", "button_stop"):
-            try:
-                getattr(self.ui, w).setEnabled(False)
-            except Exception:
-                pass
+    def _build_cover_tab(self) -> None:
+        tab = QWidget()
+        layout = QVBoxLayout(tab)
+        layout.addWidget(
+            QLabel("Editable prompt for programmatic, provenance-checked cover-letter generation.")
+        )
+        self.cover_prompt_editor = QPlainTextEdit()
+        self.save_cover_prompt_button = QPushButton("Save cover-letter prompt")
+        layout.addWidget(self.cover_prompt_editor)
+        layout.addWidget(self.save_cover_prompt_button)
+        self.tabs.addTab(tab, "Cover-letter settings")
+        self.save_cover_prompt_button.clicked.connect(self.save_cover_prompt_from_ui)
 
-        # Initialize UI with current configs if present
-        self.load_app_config()
-        self.load_gemini_config()
+    def _build_knowledge_tab(self) -> None:
+        store = WorkflowKnowledgeStore(self.settings.resolve(self.settings.workflow_knowledge_path))
+        self.knowledge_editor = WorkflowKnowledgeEditor(store)
+        self.knowledge_editor.saved.connect(lambda message: self.log(f"[KNOWLEDGE] {message}"))
+        self.tabs.addTab(self.knowledge_editor, "Workflow knowledge")
 
-        # Start a timer to poll for popup edit requests from worker threads
-        # This uses backend.core.popup_bridge.has_request/take_request/set_response
-        # to coordinate a worker requesting a UI dialog and the main UI providing
-        # the edited text back to the worker.
-        try:
-            self._popup_poll_timer = QTimer(self)
-            self._popup_poll_timer.timeout.connect(self._poll_popup_requests)
-            self._popup_poll_timer.start(200)  # poll every 200ms
-        except Exception:
-            pass
+    def _build_settings_tab(self) -> None:
+        tab = QWidget()
+        layout = QFormLayout(tab)
+        self.model_combo = QComboBox()
+        for label, model_id in MODEL_CHOICES:
+            self.model_combo.addItem(label, model_id)
+        self.model_combo.setToolTip("All listed models support the Responses API and Computer Use.")
+        self.api_key_edit = QLineEdit()
+        self.api_key_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self.show_api_key_check = QCheckBox("Show API key")
+        self.policy_combo = QComboBox()
+        self.policy_combo.addItems([policy.value for policy in ApprovalPolicy])
+        self.profile_edit = QLineEdit()
+        self.preferences_path_edit = QLineEdit()
+        self.documents_path_edit = QLineEdit()
+        self.documents_root_edit = QLineEdit()
+        self.workflow_knowledge_path_edit = QLineEdit()
+        self.waterlooworks_url_edit = QLineEdit()
+        self.auto_apply_check = QCheckBox(
+            "Automatically prepare and apply to jobs that pass suitability analysis"
+        )
+        self.tracing_check = QCheckBox("Enable Agents SDK tracing")
+        self.sensitive_tracing_check = QCheckBox("Include sensitive inputs/outputs in traces")
+        self.save_settings_button = QPushButton("Save settings")
+        layout.addRow("OpenAI model", self.model_combo)
+        layout.addRow("OpenAI API key (saved locally)", self.api_key_edit)
+        layout.addRow(self.show_api_key_check)
+        layout.addRow("Approval policy", self.policy_combo)
+        layout.addRow("Pre-screening answers file", self.profile_edit)
+        layout.addRow("Preferences", self.preferences_path_edit)
+        layout.addRow("Document metadata", self.documents_path_edit)
+        layout.addRow("Document root", self.documents_root_edit)
+        layout.addRow("Workflow knowledge", self.workflow_knowledge_path_edit)
+        layout.addRow("WaterlooWorks URL", self.waterlooworks_url_edit)
+        layout.addRow(self.auto_apply_check)
+        layout.addRow(self.tracing_check)
+        layout.addRow(self.sensitive_tracing_check)
+        layout.addRow(self.save_settings_button)
+        self.tabs.addTab(tab, "Settings")
+        self.show_api_key_check.toggled.connect(
+            lambda visible: self.api_key_edit.setEchoMode(
+                QLineEdit.EchoMode.Normal if visible else QLineEdit.EchoMode.Password
+            )
+        )
+        self.save_settings_button.clicked.connect(self.save_settings_from_ui)
 
-        # Startup log (use helpers.log so message is formatted and appears in UI)
-        try:
-            helpers_log("UI initialized.")
-        except Exception:
-            # If logs widget missing, ignore
-            pass
+    def _build_activity_tab(self) -> None:
+        tab = QWidget()
+        layout = QVBoxLayout(tab)
+        self.logs = QPlainTextEdit()
+        self.logs.setReadOnly(True)
+        self.logs.setMaximumBlockCount(10000)
+        self.logs.setPlaceholderText(
+            "Timestamped agent activity appears here while a run is in progress."
+        )
+        layout.addWidget(self.logs)
+        self.tabs.addTab(tab, "Activity")
 
-    # --------------------------
-    # App config helpers
-    # --------------------------
-    def load_app_config(self) -> None:
-        cfg = load_json(str(self._app_config_path))
-        # set widget values with safe defaults
-        self.ui.spin_confidence.setValue(float(cfg.get("confidence", self.ui.spin_confidence.value())))
-        self.ui.spin_check_interval.setValue(float(cfg.get("check_interval", self.ui.spin_check_interval.value())))
-        self.ui.spin_default_timeout.setValue(int(cfg.get("default_timeout", self.ui.spin_default_timeout.value())))
-        self.ui.spin_scroll_step.setValue(int(cfg.get("scroll_step", self.ui.spin_scroll_step.value())))
-        self.ui.spin_page_ready_timeout.setValue(int(cfg.get("page_ready_timeout", self.ui.spin_page_ready_timeout.value())))
-        self.ui.spin_post_apply_timeout.setValue(int(cfg.get("post_apply_timeout", self.ui.spin_post_apply_timeout.value())))
-        self.ui.spin_apply_retry_count.setValue(int(cfg.get("apply_retry_count", self.ui.spin_apply_retry_count.value())))
-        self.ui.spin_max_scroll_pages.setValue(int(cfg.get("max_scroll_pages", self.ui.spin_max_scroll_pages.value())))
-        self.ui.spin_row_half_height.setValue(int(cfg.get("row_half_height", self.ui.spin_row_half_height.value())))
-        self.ui.spin_left_scan_width_ratio.setValue(float(cfg.get("left_scan_width_ratio", self.ui.spin_left_scan_width_ratio.value())))
-        self.ui.edit_start_anchor.setText(str(cfg.get("start_anchor", self.ui.edit_start_anchor.text())))
-        self.ui.edit_end_anchor.setText(str(cfg.get("end_anchor", self.ui.edit_end_anchor.text())))
-
-        # Map UI checkbox to JSON key: UI checkbox 'use_text_editer' -> JSON 'use_text_editor'
-        # Apply default False when key missing in file
-        try:
-            use_text_editor_value = bool(cfg.get("use_text_editor", False))  # default False if missing
-            if hasattr(self.ui, "use_text_editer"):
-                # Note: UI object name is misspelled 'use_text_editer' but maps to 'use_text_editor' in JSON
-                self.ui.use_text_editer.setChecked(use_text_editor_value)
-        except Exception:
-            pass
-
-        # Map UI checkbox to JSON key: UI checkbox 'generater_deployment_override' -> JSON 'generater_deployment_override'
-        # Apply default False when key missing in file
-        try:
-            gen_deploy_value = bool(cfg.get("generater_deployment_override", False))  # default False if missing
-            if hasattr(self.ui, "generater_deployment_override"):
-                self.ui.generater_deployment_override.setChecked(gen_deploy_value)
-        except Exception:
-            pass
-
-    def save_app_config(self) -> None:
-        # Load existing file to preserve keys not present in UI and then update with UI values
-        existing = load_json(str(self._app_config_path))
-        cfg: dict[str, Any] = existing.copy()
-
-        # Update numeric/text fields from UI
-        cfg.update(
-            {
-                "confidence": float(self.ui.spin_confidence.value()),
-                "check_interval": float(self.ui.spin_check_interval.value()),
-                "default_timeout": int(self.ui.spin_default_timeout.value()),
-                "scroll_step": int(self.ui.spin_scroll_step.value()),
-                "page_ready_timeout": int(self.ui.spin_page_ready_timeout.value()),
-                "post_apply_timeout": int(self.ui.spin_post_apply_timeout.value()),
-                "apply_retry_count": int(self.ui.spin_apply_retry_count.value()),
-                "max_scroll_pages": int(self.ui.spin_max_scroll_pages.value()),
-                "row_half_height": int(self.ui.spin_row_half_height.value()),
-                "left_scan_width_ratio": float(self.ui.spin_left_scan_width_ratio.value()),
-                "start_anchor": str(self.ui.edit_start_anchor.text()),
-                "end_anchor": str(self.ui.edit_end_anchor.text()),
-            }
+    def _job_buttons(self) -> tuple[QPushButton, ...]:
+        return (
+            self.discover_button,
+            self.import_button,
+            self.analyze_button,
+            self.apply_button,
+            self.skip_button,
+            self.delete_job_button,
+            self.details_button,
+            self.resume_button,
+            self.retry_button,
+            self.refresh_button,
         )
 
-        # Map JSON key 'use_text_editor' from UI checkbox 'use_text_editer'
-        # If the widget is missing, preserve existing value in file or default to False
-        try:
-            if hasattr(self.ui, "use_text_editer"):
-                cfg["use_text_editor"] = bool(self.ui.use_text_editer.isChecked())
-            else:
-                cfg["use_text_editor"] = bool(existing.get("use_text_editor", False))
-        except Exception:
-            cfg["use_text_editor"] = bool(existing.get("use_text_editor", False))
+    @staticmethod
+    def _configure_edit_table(table: QTableWidget) -> None:
+        table.setSelectionBehavior(QTableWidget.SelectRows)
+        table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
+        table.horizontalHeader().setStretchLastSection(True)
 
-        # Map JSON key 'generater_deployment_override' from UI checkbox 'generater_deployment_override'
-        # If the widget is missing, preserve existing value in file or default to False
-        try:
-            if hasattr(self.ui, "generater_deployment_override"):
-                cfg["generater_deployment_override"] = bool(self.ui.generater_deployment_override.isChecked())
-            else:
-                cfg["generater_deployment_override"] = bool(existing.get("generater_deployment_override", False))
-        except Exception:
-            cfg["generater_deployment_override"] = bool(existing.get("generater_deployment_override", False))
-
-        # Persist updated config back to disk as valid JSON
-        save_json(str(self._app_config_path), cfg)
-
-    # --------------------------
-    # Gemini config helpers
-    # --------------------------
-    def load_gemini_config(self) -> None:
-        cfg = load_json(str(self._gemini_config_path))
-        # preserve original resume catalog for later
-        self._original_resume_catalog = cfg.get("RESUME_CATALOG")
-
-        self.ui.edit_api_key.setText(str(cfg.get("API_KEY", self.ui.edit_api_key.text())))
-        self.ui.edit_model_name.setText(str(cfg.get("MODEL_NAME", self.ui.edit_model_name.text())))
-        # OUTPUT_DIR widget may not exist in some UI versions
-        if hasattr(self.ui, "edit_output_dir"):
-            self.ui.edit_output_dir.setText(str(cfg.get("OUTPUT_DIR", self.ui.edit_output_dir.text())))
-        self.ui.spin_cover_letter_word_limit.setValue(int(cfg.get("COVER_LETTER_WORD_LIMIT", self.ui.spin_cover_letter_word_limit.value())))
-
-        self.ui.text_resume_selection_system_prompt.setPlainText(str(cfg.get("RESUME_SELECTION_SYSTEM_PROMPT", self.ui.text_resume_selection_system_prompt.toPlainText())))
-        self.ui.text_resume_selection_user_prompt_template.setPlainText(str(cfg.get("RESUME_SELECTION_USER_PROMPT_TEMPLATE", self.ui.text_resume_selection_user_prompt_template.toPlainText())))
-
-        self.ui.text_cover_letter_system_prompt.setPlainText(str(cfg.get("COVER_LETTER_SYSTEM_PROMPT", self.ui.text_cover_letter_system_prompt.toPlainText())))
-        self.ui.text_cover_letter_user_prompt_template.setPlainText(str(cfg.get("COVER_LETTER_USER_PROMPT_TEMPLATE", self.ui.text_cover_letter_user_prompt_template.toPlainText())))
-
-        self.ui.text_minor_change_system_prompt.setPlainText(str(cfg.get("MINOR_CHANGE_SYSTEM_PROMPT", self.ui.text_minor_change_system_prompt.toPlainText())))
-        self.ui.text_minor_change_user_prompt_template.setPlainText(str(cfg.get("MINOR_CHANGE_USER_PROMPT_TEMPLATE", self.ui.text_minor_change_user_prompt_template.toPlainText())))
-
-        self.ui.text_additional_personal_information.setPlainText(str(cfg.get("ADDITIONAL_PERSONAL_INFORMATION", self.ui.text_additional_personal_information.toPlainText())))
-
-        # Note: resume catalog table editing not implemented. Preserve original on save.
-
-    def save_gemini_config(self) -> None:
-        # Load existing file to preserve keys not present in UI (e.g., RESUME_CATALOG)
-        existing = load_json(str(self._gemini_config_path))
-        cfg: dict[str, Any] = existing.copy()
-
-        cfg.update(
-            {
-                "API_KEY": str(self.ui.edit_api_key.text()),
-                "MODEL_NAME": str(self.ui.edit_model_name.text()),
-                # "OUTPUT_DIR": str(self.ui.edit_output_dir.text()),
-            }
-        )
-
-        # OUTPUT_DIR may not be present in UI; only include it if widget exists
-        if hasattr(self.ui, "edit_output_dir"):
-            cfg["OUTPUT_DIR"] = str(self.ui.edit_output_dir.text())
-
-        cfg.update(
-            {
-                "COVER_LETTER_WORD_LIMIT": int(self.ui.spin_cover_letter_word_limit.value()),
-
-                "RESUME_SELECTION_SYSTEM_PROMPT": str(self.ui.text_resume_selection_system_prompt.toPlainText()),
-                "RESUME_SELECTION_USER_PROMPT_TEMPLATE": str(self.ui.text_resume_selection_user_prompt_template.toPlainText()),
-
-                "COVER_LETTER_SYSTEM_PROMPT": str(self.ui.text_cover_letter_system_prompt.toPlainText()),
-                "COVER_LETTER_USER_PROMPT_TEMPLATE": str(self.ui.text_cover_letter_user_prompt_template.toPlainText()),
-
-                "MINOR_CHANGE_SYSTEM_PROMPT": str(self.ui.text_minor_change_system_prompt.toPlainText()),
-                "MINOR_CHANGE_USER_PROMPT_TEMPLATE": str(self.ui.text_minor_change_user_prompt_template.toPlainText()),
-
-                "ADDITIONAL_PERSONAL_INFORMATION": str(self.ui.text_additional_personal_information.toPlainText()),
-            }
-        )
-
-        # Ensure RESUME_CATALOG preserved if it existed
-        if "RESUME_CATALOG" not in cfg and self._original_resume_catalog is not None:
-            cfg["RESUME_CATALOG"] = self._original_resume_catalog
-
-        save_json(str(self._gemini_config_path), cfg)
-
-    # --------------------------
-    # Overlay helpers
-    # --------------------------
-    def ensure_overlay_window(self) -> None:
-        if self.overlay_window is None:
-            try:
-                self.overlay_window = OverlayWindow()
-                # Wire overlay buttons to main handlers
-                try:
-                    self.overlay_window.ui.OverlayRun.clicked.connect(self.start_automation)
-                except Exception:
-                    pass
-                try:
-                    self.overlay_window.ui.OverlayPause.clicked.connect(self.pause_automation)
-                except Exception:
-                    pass
-                try:
-                    self.overlay_window.ui.OverlayResume.clicked.connect(self.resume_automation)
-                except Exception:
-                    pass
-                try:
-                    self.overlay_window.ui.OverlayStop.clicked.connect(self.stop_automation)
-                except Exception:
-                    pass
-            except Exception:
-                self.overlay_window = None
-
-    def show_overlay_window(self) -> None:
-        try:
-            self.ensure_overlay_window()
-            if self.overlay_window is None:
-                return
-            self.overlay_window.set_running_state(self.automation_running, is_pause_requested())
-            self.overlay_window.bring_to_front()
-        except Exception:
-            pass
-
-    def close_overlay_window(self) -> None:
-        try:
-            if self.overlay_window is not None:
-                try:
-                    self.overlay_window.close()
-                except Exception:
-                    pass
-                self.overlay_window = None
-        except Exception:
-            pass
-
-    def sync_control_states(self) -> None:
-        # Apply button enabled/disabled state to both main UI and overlay if present
-        def _set_enabled(widget_names, enabled: bool) -> None:
-            for name in widget_names:
-                try:
-                    getattr(self.ui, name).setEnabled(enabled)
-                except Exception:
-                    pass
-            if self.overlay_window is not None:
-                for ov_name in ("OverlayRun", "OverlayPause", "OverlayResume", "OverlayStop"):
-                    try:
-                        w = getattr(self.overlay_window.ui, ov_name)
-                        # map based on name
-                        if ov_name == "OverlayRun":
-                            w.setEnabled(enabled if name in ("run", "button_run") else not enabled)
-                    except Exception:
-                        pass
-
-    # --------------------------
-    # Automation control (QThread worker)
-    # --------------------------
-    def start_automation(self) -> None:
-        """Start automation in a QThread using AutomationWorker.
-
-        This keeps the Qt event loop responsive and allows cooperative stopping
-        via the shared stop flag.
-        """
-        if self.automation_running:
-            self.log_message("Automation is already running.")
-            return
-
-        try:
-            clear_stop()
-        except Exception:
-            pass
-        try:
-            # also ensure we are not paused when starting
-            clear_pause()
-        except Exception:
-            pass
-
-        # Show overlay when starting
-        try:
-            self.show_overlay_window()
-        except Exception:
-            pass
-
-        # Disable Run while running and enable Pause/Stop
-        try:
-            self.ui.run.setEnabled(False)
-        except Exception:
-            try:
-                self.ui.button_run.setEnabled(False)
-            except Exception:
-                pass
-
-        # enable Pause and Stop, disable Resume
-        for en_name, dis_name in (("pause", False), ("resume", True), ("stop", False)):
-            try:
-                w = getattr(self.ui, en_name)
-                if en_name == "resume":
-                    w.setEnabled(False)
-                else:
-                    w.setEnabled(True)
-            except Exception:
-                pass
-
-        # reflect into overlay
-        try:
-            if self.overlay_window is not None:
-                self.overlay_window.set_running_state(True, False)
-        except Exception:
-            pass
-
-        self.log_message("Automation started.")
-
-        # Create thread and worker
-        thread = QThread()
-        worker = AutomationWorker()
-        worker.moveToThread(thread)
-
-        # Wire signals
-        thread.started.connect(worker.run)
-        worker.finished.connect(self.on_worker_finished)
-        worker.finished.connect(thread.quit)
-        worker.error.connect(lambda msg: QTimer.singleShot(0, lambda: self.log_message(f"Automation error: {msg}")))
-
-        # When the thread fully finishes, ensure we clear references
-        def _thread_cleanup() -> None:
-            try:
-                # Clear stored references on the main thread
-                self.automation_thread = None
-                self.automation_worker = None
-            except Exception:
-                pass
-
-        thread.finished.connect(_thread_cleanup)
-
-        # Store refs and start
-        self.automation_thread = thread
-        self.automation_worker = worker
-        self.automation_running = True
-        thread.start()
-
-    # Keep a compatibility wrapper if other code calls run_automation
-    def run_automation(self) -> None:
-        self.start_automation()
-
-    def on_worker_finished(self) -> None:
-        # Worker finished; re-enable Run and update state
-        try:
-            self.automation_running = False
-            # Ensure any paused state is cleared
-            try:
-                clear_pause()
-            except Exception:
-                pass
-
-            # Restore button states: Run enabled, Pause/Resume/Stop disabled
-            try:
-                self.ui.run.setEnabled(True)
-            except Exception:
-                try:
-                    self.ui.button_run.setEnabled(True)
-                except Exception:
-                    pass
-
-            for w in ("pause", "Pause", "button_pause"):
-                try:
-                    getattr(self.ui, w).setEnabled(False)
-                except Exception:
-                    pass
-            for w in ("resume", "Resume", "button_resume"):
-                try:
-                    getattr(self.ui, w).setEnabled(False)
-                except Exception:
-                    pass
-            for w in ("stop", "button_stop"):
-                try:
-                    getattr(self.ui, w).setEnabled(False)
-                except Exception:
-                    pass
-
-            # close overlay on stop
-            try:
-                if is_stop_requested():
-                    # Close overlay on main thread
-                    QTimer.singleShot(0, lambda: self.close_overlay_window())
-            except Exception:
-                pass
-
-            if is_stop_requested():
-                self.log_message("Automation stopped.")
-            else:
-                self.log_message("Automation finished.")
-
-            # update overlay state if present
-            try:
-                # Use UI-thread safe setter
-                QTimer.singleShot(0, lambda: self._overlay_set_running_state(False, False))
-            except Exception:
-                pass
-        except Exception:
-            pass
-
-    def pause_automation(self) -> None:
-        # Pause the running automation cooperatively
-        if not self.automation_running:
-            self.log_message("Automation is not running.")
-            return
-        try:
-            if is_pause_requested():
-                self.log_message("Automation is already paused.")
-                return
-        except Exception:
-            pass
-
-        try:
-            request_pause()
-        except Exception:
-            pass
-
-        self.log_message("Automation paused.")
-        # Disable Pause, enable Resume
-        for w in ("pause", "Pause", "button_pause"):
-            try:
-                getattr(self.ui, w).setEnabled(False)
-            except Exception:
-                pass
-        for w in ("resume", "Resume", "button_resume"):
-            try:
-                getattr(self.ui, w).setEnabled(True)
-            except Exception:
-                pass
-
-        # reflect into overlay
-        try:
-            QTimer.singleShot(0, lambda: self._overlay_set_running_state(True, True))
-        except Exception:
-            pass
-
-    def resume_automation(self) -> None:
-        # Resume the paused automation
-        if not self.automation_running:
-            self.log_message("Automation is not running.")
-            return
-        try:
-            if not is_pause_requested():
-                self.log_message("Automation is not paused.")
-                return
-        except Exception:
-            pass
-
-        try:
-            clear_pause()
-        except Exception:
-            pass
-
-        self.log_message("Automation resumed.")
-        # Enable Pause, disable Resume
-        for w in ("pause", "Pause", "button_pause"):
-            try:
-                getattr(self.ui, w).setEnabled(True)
-            except Exception:
-                pass
-        for w in ("resume", "Resume", "button_resume"):
-            try:
-                getattr(self.ui, w).setEnabled(False)
-            except Exception:
-                pass
-
-        # reflect into overlay
-        try:
-            QTimer.singleShot(0, lambda: self._overlay_set_running_state(True, False))
-        except Exception:
-            pass
-
-    def stop_automation(self) -> None:
-        # Signal the automation to stop cooperatively without closing the UI
-        if not self.automation_running:
-            self.log_message("Automation is not running.")
-            return
-
-        try:
-            request_stop()
-            # ensure pause cleared so worker can exit if it was paused
-            try:
-                clear_pause()
-            except Exception:
-                pass
-            self.log_message("Stop requested by user.")
-
-            # Disable Pause and Resume while stopping
-            for w in ("pause", "Pause", "button_pause"):
-                try:
-                    getattr(self.ui, w).setEnabled(False)
-                except Exception:
-                    pass
-            for w in ("resume", "Resume", "button_resume"):
-                try:
-                    getattr(self.ui, w).setEnabled(False)
-                except Exception:
-                    pass
-
-            # close overlay on stop (main thread)
-            try:
-                QTimer.singleShot(0, lambda: self.close_overlay_window())
-            except Exception:
-                pass
-
-            QMessageBox.information(self, "Stop", "Stop requested — automation will stop shortly.")
-        except Exception as exc:
-            QMessageBox.warning(self, "Stop", f"Failed to request stop: {exc}")
-
-    # --------------------------
-    # Resume catalog helpers
-    # --------------------------
-    def add_resume_row(self) -> None:
-        # Insert an empty row at the bottom of the resume catalog table
-        table = self.ui.table_resume_catalog
+    @staticmethod
+    def _append_text_row(table: QTableWidget, values: list[str] | None = None) -> int:
         row = table.rowCount()
         table.insertRow(row)
-        table.setItem(row, 0, QTableWidgetItem(""))
-        table.setItem(row, 1, QTableWidgetItem(""))
+        for column in range(table.columnCount()):
+            table.setItem(
+                row,
+                column,
+                QTableWidgetItem(values[column] if values and column < len(values) else ""),
+            )
+        return row
 
-    def remove_resume_row(self) -> None:
-        # Remove the currently selected row if any
-        table = self.ui.table_resume_catalog
-        current = table.currentRow()
-        if current >= 0:
-            table.removeRow(current)
+    @staticmethod
+    def _delete_selected_row(table: QTableWidget) -> None:
+        for row in sorted({index.row() for index in table.selectedIndexes()}, reverse=True):
+            table.removeRow(row)
 
-    # --------------------------
-    # Logging helpers
-    # --------------------------
-    def handle_external_log(self, message: str) -> None:
-        # Called by helpers.log in background threads — emit signal to append in UI thread
+    @staticmethod
+    def _cell(table: QTableWidget, row: int, column: int) -> str:
+        item = table.item(row, column)
+        return item.text().strip() if item else ""
+
+    @staticmethod
+    def _split_values(value: str, separator: str = ",") -> list[str]:
+        pattern = r"[,\n]" if separator == "," else r"[;\n]"
+        return [item.strip() for item in re.split(pattern, value) if item.strip()]
+
+    def _load_settings_widgets(self) -> None:
+        configured_model = self.settings.model
+        displayed_model = MODEL_ALIASES.get(configured_model, configured_model)
+        model_index = self.model_combo.findData(displayed_model)
+        if model_index < 0:
+            self.model_combo.addItem(f"Configured model — {configured_model}", configured_model)
+            model_index = self.model_combo.count() - 1
+        self.model_combo.setCurrentIndex(model_index)
+        self.api_key_edit.setText(current_api_key(self.settings.resolve(".env")))
+        self.policy_combo.setCurrentText(self.settings.approval_policy.value)
+        self.profile_edit.setText(self.settings.candidate_profile_path)
+        self.preferences_path_edit.setText(self.settings.preferences_path)
+        self.documents_path_edit.setText(self.settings.documents_metadata_path)
+        self.documents_root_edit.setText(self.settings.documents_root)
+        self.workflow_knowledge_path_edit.setText(self.settings.workflow_knowledge_path)
+        self.waterlooworks_url_edit.setText(self.settings.waterlooworks_url)
+        self.auto_apply_check.setChecked(self.settings.auto_apply_suitable_jobs)
+        self.tracing_check.setChecked(self.settings.tracing_enabled)
+        self.sensitive_tracing_check.setChecked(self.settings.trace_include_sensitive_data)
+        self._load_profile_widgets()
+        self._load_preference_widgets()
+        self._load_document_widgets()
+        self.cover_prompt_editor.setPlainText(
+            self._config_text(self.settings.cover_letter_prompt_path, "prompts/cover_letter.md")
+        )
+
+    def _config_text(self, configured: str, example: str) -> str:
+        target = self.settings.resolve(configured)
+        source = target if target.exists() else self.settings.resolve(example)
+        return source.read_text(encoding="utf-8") if source.exists() else ""
+
+    def _load_profile_widgets(self) -> None:
+        profile_path = self.settings.resolve(self.settings.candidate_profile_path)
+        if profile_path.exists():
+            self._editing_profile = CandidateProfile.model_validate_json(
+                profile_path.read_text(encoding="utf-8")
+            )
+        else:
+            self._editing_profile = CandidateProfile()
+        facts = self._editing_profile.facts
+        self.screening_table.setRowCount(0)
+        for item in facts.screening_answers:
+            self._append_screening_row(
+                item.question,
+                str(item.answer),
+                item.approved,
+                item.notes,
+                item.learned,
+            )
+
+    def _append_screening_row(
+        self,
+        question: str = "",
+        answer: str = "",
+        approved: bool = False,
+        notes: str = "",
+        learned: bool = False,
+    ) -> None:
+        row = self._append_text_row(
+            self.screening_table,
+            [question, answer, "", "Learned" if learned else "Not learned", notes],
+        )
+        checkbox = QCheckBox()
+        checkbox.setChecked(approved)
+        self.screening_table.setCellWidget(row, 2, checkbox)
+        source_item = self.screening_table.item(row, 3)
+        source_item.setFlags(source_item.flags() & ~Qt.ItemIsEditable)
+
+    def _load_preference_widgets(self) -> None:
+        self._editing_preferences = JobPreferences.model_validate_json(
+            self._config_text(self.settings.preferences_path, "preferences.example.json")
+        )
+        preferences = self._editing_preferences
+        self.preferred_locations_edit.setText(", ".join(preferences.preferred_locations))
+        self.allowed_locations_edit.setText(", ".join(preferences.allowed_locations))
+        self.excluded_locations_edit.setText(", ".join(preferences.excluded_locations))
+        self.preferred_roles_edit.setText(
+            ", ".join(
+                [*preferences.preferred_role_keywords, *preferences.preferred_role_categories]
+            )
+        )
+        self.excluded_roles_edit.setText(", ".join(preferences.excluded_role_keywords))
+        self.allowed_terms_edit.setText(", ".join(map(str, preferences.allowed_work_term_months)))
+        self.auto_skip_spin.setValue(preferences.auto_skip_below)
+        self.review_spin.setValue(preferences.show_for_review_above)
+        self.remote_check.setChecked(preferences.prefer_remote)
+        self.hybrid_check.setChecked(preferences.prefer_hybrid)
+        self.generate_cover_check.setChecked(preferences.generate_cover_letters)
+
+    def _load_document_widgets(self) -> None:
+        manager = self._document_manager()
+        library = manager.load() if manager.metadata_path.exists() else DocumentLibrary()
+        self._show_document_library(manager.detect(library))
+
+    def _show_document_library(self, library: DocumentLibrary) -> None:
+        self.documents_table.setRowCount(0)
+        for document in library.documents:
+            self._append_document_row(document)
+
+    def _document_manager(self) -> DocumentManager:
+        return DocumentManager(
+            self.settings.resolve(self.settings.documents_metadata_path),
+            self.settings.resolve(self.settings.documents_root),
+        )
+
+    def _document_library_from_ui(self) -> DocumentLibrary:
+        documents = []
+        seen_ids: set[str] = set()
+        for row in range(self.documents_table.rowCount()):
+            filename = self._cell(self.documents_table, row, 0)
+            if not filename:
+                raise ValueError(f"Document row {row + 1} has no local filename")
+            filename_item = self.documents_table.item(row, 0)
+            document_id = filename_item.data(Qt.UserRole) or self._unique_document_id(filename)
+            if document_id in seen_ids:
+                document_id = f"{document_id}_{row + 1}"
+            seen_ids.add(document_id)
+            category = self.documents_table.cellWidget(row, 2)
+            policy = self.documents_table.cellWidget(row, 3)
+            active = self.documents_table.cellWidget(row, 5)
+            documents.append(
+                DocumentMetadata(
+                    id=document_id,
+                    filename=filename,
+                    type="resume"
+                    if isinstance(category, QComboBox) and category.currentText() == "Resume"
+                    else "other",
+                    send_policy=policy.currentData()
+                    if isinstance(policy, QComboBox)
+                    else "necessary",
+                    tags=self._split_values(self._cell(self.documents_table, row, 4)),
+                    waterlooworks_name=self._cell(self.documents_table, row, 1),
+                    active=isinstance(active, QCheckBox) and active.isChecked(),
+                )
+            )
+        return DocumentLibrary(documents=documents)
+
+    def _append_document_row(self, document: DocumentMetadata | None = None) -> None:
+        row = self.documents_table.rowCount()
+        self.documents_table.insertRow(row)
+        filename = document.filename if document else ""
+        filename_item = QTableWidgetItem(filename)
+        filename_item.setData(Qt.UserRole, document.id if document else "")
+        self.documents_table.setItem(row, 0, filename_item)
+        self.documents_table.setItem(
+            row, 1, QTableWidgetItem(document.waterlooworks_name if document else "")
+        )
+        category = QComboBox()
+        category.addItems(["Resume", "Other"])
+        category.setCurrentText("Resume" if document and document.type == "resume" else "Other")
+        self.documents_table.setCellWidget(row, 2, category)
+        policy = QComboBox()
+        policy.addItem("Send if necessary", "necessary")
+        policy.addItem("Send if it helps the application", "helpful")
+        configured_policy = document.send_policy if document else "necessary"
+        policy.setCurrentIndex(max(0, policy.findData(configured_policy)))
+        policy.setEnabled(category.currentText() == "Other")
+        policy.setToolTip("This policy applies only to Other documents.")
+        category.currentTextChanged.connect(
+            lambda value, widget=policy: widget.setEnabled(value == "Other")
+        )
+        self.documents_table.setCellWidget(row, 3, policy)
+        self.documents_table.setItem(
+            row, 4, QTableWidgetItem(", ".join(document.tags) if document else "")
+        )
+        active = QCheckBox()
+        active.setChecked(document.active if document else True)
+        self.documents_table.setCellWidget(row, 5, active)
+
+    def add_document_from_dialog(self) -> None:
+        root = self.settings.resolve(self.settings.documents_root).resolve()
+        filename, _filter = QFileDialog.getOpenFileName(
+            self,
+            "Choose application document",
+            str(root),
+            "Documents (*.pdf *.doc *.docx);;All files (*)",
+        )
+        if not filename:
+            return
         try:
-            self.log_signal.emit(message)
-        except Exception:
-            pass
+            relative = str(self.settings.resolve(filename).resolve().relative_to(root)).replace(
+                "\\", "/"
+            )
+        except ValueError:
+            QMessageBox.warning(
+                self,
+                "File outside document library",
+                f"Copy the file under {root} first, then add it again.",
+            )
+            return
+        self._append_document_row(
+            DocumentMetadata(
+                id=self._unique_document_id(relative),
+                filename=relative,
+                type="other",
+            )
+        )
 
-    def log_message(self, message: str) -> None:
+    def auto_detect_documents(self) -> None:
         try:
-            now = message
-            self.ui.text_logs.appendPlainText(now)
-            # Also update overlay status stream with the latest line
+            manager = self._document_manager()
+            library = manager.detect(self._document_library_from_ui())
+            manager.save(library)
+            self._show_document_library(library)
+            self.log(f"Detected and saved {len(library.documents)} document(s).")
+        except Exception as exc:
+            QMessageBox.warning(self, "Document detection failed", str(exc))
+
+    def _unique_document_id(self, filename: str) -> str:
+        base = (
+            re.sub(
+                r"[^a-z0-9]+", "_", filename.rsplit("/", 1)[-1].rsplit(".", 1)[0].casefold()
+            ).strip("_")
+            or "document"
+        )
+        existing = {
+            self.documents_table.item(row, 0).data(Qt.UserRole)
+            for row in range(self.documents_table.rowCount())
+            if self.documents_table.item(row, 0)
+        }
+        candidate = base
+        number = 2
+        while candidate in existing:
+            candidate = f"{base}_{number}"
+            number += 1
+        return candidate
+
+    def save_settings_from_ui(self) -> None:
+        save_api_key(self.settings.resolve(".env"), self.api_key_edit.text())
+        selected_model = self.model_combo.currentData()
+        if isinstance(selected_model, str) and selected_model:
+            self.settings.model = selected_model
+        self.settings.approval_policy = ApprovalPolicy(self.policy_combo.currentText())
+        self.settings.candidate_profile_path = (
+            self.profile_edit.text().strip() or "candidate_profile.json"
+        )
+        self.settings.preferences_path = (
+            self.preferences_path_edit.text().strip() or "preferences.json"
+        )
+        self.settings.documents_metadata_path = (
+            self.documents_path_edit.text().strip() or "documents.json"
+        )
+        self.settings.documents_root = self.documents_root_edit.text().strip() or "data/documents"
+        self.settings.workflow_knowledge_path = (
+            self.workflow_knowledge_path_edit.text().strip() or "data/workflow_knowledge.json"
+        )
+        self.settings.waterlooworks_url = self.waterlooworks_url_edit.text().strip()
+        self.settings.auto_apply_suitable_jobs = self.auto_apply_check.isChecked()
+        self.settings.tracing_enabled = self.tracing_check.isChecked()
+        self.settings.trace_include_sensitive_data = self.sensitive_tracing_check.isChecked()
+        save_settings(self.settings)
+        self.system = JobApplicationSystem(self.settings, self.repository)
+        self.knowledge_editor.set_store(
+            WorkflowKnowledgeStore(self.settings.resolve(self.settings.workflow_knowledge_path))
+        )
+        self._load_profile_widgets()
+        self._load_preference_widgets()
+        self._load_document_widgets()
+        self.log("Settings saved.")
+
+    def save_profile_from_ui(self) -> None:
+        try:
+            data = self._editing_profile.model_dump(mode="python")
+            facts = data["facts"]
+            screening_answers = []
+            for row in range(self.screening_table.rowCount()):
+                question = self._cell(self.screening_table, row, 0)
+                answer = self._cell(self.screening_table, row, 1)
+                if not question and not answer:
+                    continue
+                if not question or not answer:
+                    raise ValueError(
+                        f"Screening-answer row {row + 1} requires both a question and answer"
+                    )
+                approved_widget = self.screening_table.cellWidget(row, 2)
+                screening_answers.append(
+                    {
+                        "question": question,
+                        "answer": answer,
+                        "approved": isinstance(approved_widget, QCheckBox)
+                        and approved_widget.isChecked(),
+                        "learned": self._cell(self.screening_table, row, 3) == "Learned",
+                        "notes": self._cell(self.screening_table, row, 4),
+                    }
+                )
+            facts["screening_answers"] = screening_answers
+            profile = CandidateProfile.model_validate(data)
+            save_profile(profile, self.settings.resolve(self.settings.candidate_profile_path))
+            self._editing_profile = profile
+            self.log("Pre-screening answers saved.")
+        except Exception as exc:
+            QMessageBox.warning(self, "Invalid pre-screening answers", str(exc))
+
+    def save_preferences_from_ui(self) -> None:
+        try:
+            preferences = self._editing_preferences.model_copy(
+                update={
+                    "preferred_locations": self._split_values(self.preferred_locations_edit.text()),
+                    "allowed_locations": self._split_values(self.allowed_locations_edit.text()),
+                    "excluded_locations": self._split_values(self.excluded_locations_edit.text()),
+                    "preferred_role_keywords": self._split_values(self.preferred_roles_edit.text()),
+                    "preferred_role_categories": [],
+                    "excluded_role_keywords": self._split_values(self.excluded_roles_edit.text()),
+                    "allowed_work_term_months": [
+                        int(value) for value in self._split_values(self.allowed_terms_edit.text())
+                    ],
+                    "auto_skip_below": self.auto_skip_spin.value(),
+                    "show_for_review_above": self.review_spin.value(),
+                    "prefer_remote": self.remote_check.isChecked(),
+                    "prefer_hybrid": self.hybrid_check.isChecked(),
+                    "generate_cover_letters": self.generate_cover_check.isChecked(),
+                }
+            )
+            preferences = JobPreferences.model_validate(preferences.model_dump())
+            save_preferences(preferences, self.settings.resolve(self.settings.preferences_path))
+            self._editing_preferences = preferences
+            self.log("Preferences validated and saved.")
+        except Exception as exc:
+            QMessageBox.warning(self, "Invalid preferences", str(exc))
+
+    def save_documents_from_ui(self) -> None:
+        try:
+            manager = self._document_manager()
+            library = self._document_library_from_ui()
+            for document in library.documents:
+                manager.path_for(document)
+            manager.save(library)
+            self._load_document_widgets()
+            self.log("Document links validated and saved.")
+        except Exception as exc:
+            QMessageBox.warning(self, "Invalid documents", str(exc))
+
+    def save_cover_prompt_from_ui(self) -> None:
+        try:
+            service = CoverLetterService(
+                self.settings.resolve(self.settings.cover_letter_prompt_path),
+                self.settings.resolve(self.settings.generated_cover_letters_path),
+                self.settings.model,
+            )
+            service.save_prompt(self.cover_prompt_editor.toPlainText())
+            self.log("Cover-letter prompt saved.")
+        except Exception as exc:
+            QMessageBox.warning(self, "Could not save prompt", str(exc))
+
+    def import_job_dialog(self) -> None:
+        dialog = JobImportDialog(self)
+        if dialog.exec() != QDialog.Accepted:
+            return
+        try:
+            create = parse_waterlooworks_text(
+                dialog.posting.toPlainText(),
+                url=dialog.url.text(),
+                employer=dialog.employer.text(),
+                title=dialog.title.text(),
+                location=dialog.location.text(),
+            )
+            job, created = import_job(self.repository, create)
+            self.log(f"{'Imported' if created else 'Deduplicated'}: {job.employer} — {job.title}")
+            self.refresh_jobs(job.id)
+        except Exception as exc:
+            QMessageBox.warning(self, "Import failed", str(exc))
+
+    def discover_jobs(self) -> None:
+        policy = ApprovalPolicy(self.policy_combo.currentText())
+        self.run_task(
+            "Starting sequential queue. Keep the authenticated WaterlooWorks browser visible.",
+            lambda: self.system.run_workflow_sync(policy),
+            "",
+        )
+
+    def retry_current(self) -> None:
+        job_id = self.repository.workflow().get("current_job_id") or self.require_selected_job_id()
+        if not job_id:
+            return
+        self.run_task(
+            "Inspecting the current application before retrying…",
+            lambda: self.system.retry_application_sync(job_id),
+            job_id,
+        )
+
+    def selected_job_id(self) -> str | None:
+        row = self.jobs_table.currentRow()
+        item = self.jobs_table.item(row, 0) if row >= 0 else None
+        return item.data(Qt.UserRole) if item else None
+
+    def require_selected_job_id(self) -> str | None:
+        job_id = self.selected_job_id()
+        if not job_id:
+            QMessageBox.information(self, "Choose a job", "Select a job first.")
+        return job_id
+
+    def refresh_jobs(self, select_job_id: str | None = None) -> None:
+        jobs = self.repository.list_jobs()
+        self.jobs_table.setRowCount(len(jobs))
+        target_row = -1
+        for row, job in enumerate(jobs):
             try:
-                if self.overlay_window is not None:
-                    # Schedule safe overlay update on main thread
-                    QTimer.singleShot(0, lambda text=now: self._overlay_set_status_stream(text))
-            except Exception:
-                pass
-        except Exception:
-            pass
+                application = self.repository.application(job.id)
+            except KeyError:
+                application = {}
+            selected = application.get("selected_documents") or {}
+            values = [
+                job.status.value,
+                job.employer,
+                job.title,
+                job.location,
+                str(job.analysis.overall_match) if job.analysis else "—",
+                ", ".join(job.analysis.matched_skills) if job.analysis else "",
+                ", ".join(job.analysis.missing_skills) if job.analysis else "",
+                "Required" if job.cover_letter_required else "No",
+                selected.get("resume_id", ""),
+                ", ".join(selected.get("supporting_document_ids", [])),
+            ]
+            for column, value in enumerate(values):
+                item = QTableWidgetItem(value)
+                if column == 0:
+                    item.setData(Qt.UserRole, job.id)
+                self.jobs_table.setItem(row, column, item)
+            if select_job_id == job.id:
+                target_row = row
+        if target_row >= 0:
+            self.jobs_table.selectRow(target_row)
+        elif jobs and self.jobs_table.currentRow() < 0:
+            self.jobs_table.selectRow(0)
+        self.show_selected_details()
 
-    def _overlay_set_status_stream(self, text: str) -> None:
+    def show_selected_details(self) -> None:
+        job_id = self.selected_job_id()
+        if not job_id:
+            self.details.clear()
+            self.progress_view.clear()
+            return
+        job = self.repository.get_job(job_id)
+        lines = [
+            f"{job.employer} — {job.title}",
+            f"Location: {job.location or 'Unknown'}",
+            f"Status: {job.status.value}",
+            f"WaterlooWorks ID: {job.waterlooworks_id or 'Not provided'}",
+            f"Arrangement: {job.work_arrangement or 'Not provided'}",
+            f"URL: {job.url or 'Not provided'}",
+            f"Required documents: {', '.join(job.required_documents) or 'Not stated'}",
+            f"Cover letter required: {'Yes' if job.cover_letter_required else 'No'}",
+            "",
+        ]
+        if job.analysis:
+            lines.extend(
+                [
+                    f"Overall: {job.analysis.overall_match}/100",
+                    f"Skills / Experience / Location / Role: {job.analysis.skills_match} / {job.analysis.experience_match} / {job.analysis.location_match} / {job.analysis.role_match}",
+                    f"Matched: {', '.join(job.analysis.matched_skills)}",
+                    f"Missing: {', '.join(job.analysis.missing_skills)}",
+                    f"Recommendation: {job.analysis.recommendation}",
+                    "",
+                    "Reasons:",
+                    *[f"• {reason}" for reason in job.analysis.reasons],
+                    "",
+                ]
+            )
         try:
-            if self.overlay_window is not None and hasattr(self.overlay_window, "set_status_stream"):
-                self.overlay_window.set_status_stream(text)
-        except Exception:
+            application = self.repository.application(job_id)
+            if application["pending_question"]:
+                lines.extend(["Agent paused:", application["pending_question"]["question"], ""])
+            if application.get("errors"):
+                lines.extend(
+                    [
+                        "Errors:",
+                        *[f"• {item['message']}" for item in application["errors"]],
+                        "",
+                    ]
+                )
+        except KeyError:
             pass
+        lines.extend(["Posting", "───────", job.posting_text])
+        self.details.setPlainText("\n".join(lines))
+        self._show_progress(job_id)
 
-    def _overlay_set_running_state(self, running: bool, paused: bool) -> None:
+    def _show_progress(self, job_id: str) -> None:
         try:
-            if self.overlay_window is not None and hasattr(self.overlay_window, "set_running_state"):
-                self.overlay_window.set_running_state(running, paused)
-        except Exception:
-            pass
+            application = self.repository.application(job_id)
+        except KeyError:
+            self.progress_view.setPlainText("No application has been authorized for this job.")
+            return
+        lines = [
+            f"Application: {job_id}",
+            f"Policy: {application['approval_policy']}",
+            "",
+        ]
+        for step, item in application["progress"].items():
+            marker = "✓" if item["state"] == "complete" else "…"
+            lines.append(f"{marker} {step.replace('_', ' ').title()}: {item.get('detail', '')}")
+        if application["pending_question"]:
+            lines.extend(["", "Waiting:", application["pending_question"]["question"]])
+        if application.get("generated_cover_letter_path"):
+            lines.extend(
+                [
+                    "",
+                    f"Generated cover letter: {application['generated_cover_letter_path']}",
+                ]
+            )
+        self.progress_view.setPlainText("\n".join(lines))
 
-    def _poll_popup_requests(self) -> None:
-        """Check for pending popup edit requests and show the modal editor.
+    def analyze_selected(self) -> None:
+        job_id = self.require_selected_job_id()
+        if job_id:
+            self.run_task("Analyzing job…", lambda: self.system.analyze_job_sync(job_id), job_id)
 
-        This runs on the UI thread. When a worker calls request_edit(text),
-        the popup_bridge sets a flag. This method takes the request, shows the
-        modal PopupEditorDialog, and calls set_response(edited_text) to wake the
-        waiting worker thread.
-        """
+    def apply_selected(self) -> None:
+        job_id = self.require_selected_job_id()
+        if not job_id:
+            return
+        job = self.repository.get_job(job_id)
+        if job.status == ApplicationStatus.FILTERED_OUT:
+            QMessageBox.information(
+                self,
+                "Filtered out",
+                "Restore this job to REVIEW in the database before applying.",
+            )
+            return
+        if job.analysis is None:
+            QMessageBox.information(
+                self,
+                "Analyze first",
+                "Analyze this job before authorizing an application.",
+            )
+            return
+        policy = ApprovalPolicy(self.policy_combo.currentText())
+        workflow = self.repository.workflow()
+        if workflow.get("active") and workflow.get("current_job_id") == job_id:
+            policy = ApprovalPolicy(workflow["policy"])
+        message = (
+            f"Authorize Computer Use to prepare this WaterlooWorks application?\n\n"
+            f"{job.employer} — {job.title}\nPolicy: {policy.value}\n\n"
+            "Unknown, sensitive, legal, CAPTCHA, MFA, and authentication issues will pause."
+        )
+        if QMessageBox.question(self, "Authorize application", message) != QMessageBox.Yes:
+            return
+        self.run_task(
+            "Application authorized; Computer Use is working…",
+            lambda: self.system.authorize_and_start_sync(job_id, policy),
+            job_id,
+        )
+
+    def skip_selected(self) -> None:
+        job_id = self.require_selected_job_id()
+        if not job_id:
+            return
         try:
-            from backend.core.popup_bridge import has_request, take_request, set_response
-            if not has_request():
+            self.system.skip(job_id)
+            self.log("Job skipped; Computer Use was not started.")
+            self.refresh_jobs(job_id)
+            if self.repository.workflow().get("active"):
+                self.discover_jobs()
+        except Exception as exc:
+            QMessageBox.warning(self, "Could not skip", str(exc))
+
+    def delete_selected_job(self) -> None:
+        job_id = self.require_selected_job_id()
+        if not job_id:
+            return
+        job = self.repository.get_job(job_id)
+        answer = QMessageBox.question(
+            self,
+            "Delete scanned job",
+            "Permanently delete this job from the local application?\n\n"
+            f"{job.employer} — {job.title}\n\n"
+            "This removes its analysis, application history, events, material records, "
+            "and agent session history. It does not change WaterlooWorks or delete files "
+            "from disk.",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        if answer != QMessageBox.Yes:
+            return
+        try:
+            self.system.delete_job_sync(job_id)
+            self.log(f"Deleted local job: {job.employer} — {job.title}")
+            self.refresh_jobs()
+        except Exception as exc:
+            QMessageBox.warning(self, "Could not delete job", str(exc))
+
+    def resume_selected(self) -> None:
+        job_id = self.require_selected_job_id()
+        if not job_id:
+            return
+        try:
+            pending = self.repository.application(job_id)["pending_question"]
+        except KeyError:
+            pending = None
+        if not pending:
+            QMessageBox.information(
+                self, "Nothing pending", "This application is not waiting for input."
+            )
+            return
+        if pending["kind"] == "SUBMISSION_APPROVAL_REQUIRED":
+            approved = (
+                QMessageBox.question(
+                    self,
+                    "Final submission approval",
+                    pending["question"],
+                    QMessageBox.Yes | QMessageBox.No,
+                    QMessageBox.No,
+                )
+                == QMessageBox.Yes
+            )
+            response = ""
+        else:
+            dialog = QDialog(self)
+            dialog.setWindowTitle("Agent needs your input")
+            layout = QVBoxLayout(dialog)
+            label = QLabel(pending["question"])
+            label.setWordWrap(True)
+            answer = QPlainTextEdit()
+            answer.setPlaceholderText(
+                "Complete CAPTCHA/MFA in the browser and enter 'done', or provide the exact truthful answer."
+            )
+            buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+            buttons.accepted.connect(dialog.accept)
+            buttons.rejected.connect(dialog.reject)
+            layout.addWidget(label)
+            layout.addWidget(answer)
+            layout.addWidget(buttons)
+            if dialog.exec() != QDialog.Accepted:
                 return
-            original = take_request()
-            if original is None:
-                # nothing to do
-                set_response(None)
+            response = answer.toPlainText().strip()
+            if not response:
+                QMessageBox.warning(self, "Response required", "Enter a response before resuming.")
                 return
+            approved = True
+        self.run_task(
+            "Resuming the same persisted agent run…",
+            lambda: self.system.resume_application_sync(
+                job_id, response=response, approve=approved
+            ),
+            job_id,
+            refresh_profile=(
+                pending["kind"] == QuestionKind.USER_INPUT.value
+                and pending["tool_name"] == "request_user_input"
+            ),
+        )
 
-            # Create the popup editor without a parent so the main window is not
-            # brought to the front when the editor appears. The dialog itself is
-            # set to ApplicationModal and WindowStaysOnTop in its implementation.
-            dlg = PopupEditorDialog(None)
-            edited = dlg.edit_text(original)
-            # If edited is None, user cancelled - use None to indicate no change
-            set_response(edited)
-            # Log the event
+    def run_task(
+        self,
+        message: str,
+        task: Callable[[], Any],
+        job_id: str,
+        *,
+        refresh_profile: bool = False,
+    ) -> None:
+        if self._thread is not None:
+            QMessageBox.information(self, "Agent busy", "Wait for the current operation to finish.")
+            return
+        self.log(message)
+        self._task_started_at = time.monotonic()
+        self.system.control.set_activity_callback(self.agent_activity.emit)
+        self.log(
+            f"[RUN] Starting operation; model={self.settings.model}; job={job_id or 'sequential queue'}"
+        )
+        self.system.control.begin(message)
+        self.system.set_status_callback(self.agent_status.emit)
+        self.monitor.start(message)
+        self.stop_agent_button.setEnabled(True)
+        self._refresh_profile_after_task = refresh_profile
+        self._set_action_buttons(False)
+        thread = QThread(self)
+        worker = TaskWorker(task, job_id)
+        worker.moveToThread(thread)
+        thread.started.connect(worker.run)
+        worker.finished.connect(self._task_finished)
+        worker.failed.connect(self._task_failed)
+        worker.finished.connect(thread.quit)
+        worker.failed.connect(thread.quit)
+        worker.finished.connect(worker.deleteLater)
+        worker.failed.connect(worker.deleteLater)
+        thread.finished.connect(self._task_cleanup)
+        self._thread = thread
+        self._worker = worker
+        thread.start()
+
+    @Slot(object, str)
+    def _task_finished(self, value: Any, job_id: str) -> None:
+        self.log(f"[RUN] Operation finished in {time.monotonic() - self._task_started_at:.1f}s")
+        job_id = getattr(value, "job_id", "") or job_id
+        if isinstance(value, RunUpdate):
+            self.log(f"{value.status.value}: {value.message}")
+        else:
+            self.log(str(getattr(value, "message", "Agent operation completed.")))
+        if getattr(self, "_refresh_profile_after_task", False):
+            self._load_profile_widgets()
+        self.refresh_jobs(job_id or None)
+        self.monitor.finish(getattr(value, "message", "Operation completed."))
+
+    @Slot(object, str)
+    def _task_failed(self, error: BaseException, job_id: str) -> None:
+        self.log(
+            f"[RUN] Operation ended with {type(error).__name__} after {time.monotonic() - self._task_started_at:.1f}s"
+        )
+        job_id = self.repository.workflow().get("current_job_id") or job_id
+        if isinstance(error, AgentStoppedError):
+            self.log(
+                "Agent stopped. Saved progress is retained; inspect the browser before retrying."
+            )
+            self.monitor.finish("Stopped. Choose Retry current, Continue queue, or Skip.")
+            self.refresh_jobs(job_id or None)
+            return
+        presentation = present_agent_error(error)
+        self.monitor.finish("Paused on error: " + presentation.message)
+        self.log(f"Error: {presentation.message}")
+        if getattr(self, "_refresh_profile_after_task", False):
+            self._load_profile_widgets()
+        self.refresh_jobs(job_id or None)
+        dialog = QMessageBox(self)
+        dialog.setIcon(QMessageBox.Warning)
+        dialog.setWindowTitle(presentation.title)
+        dialog.setText(presentation.message)
+        dialog.addButton(QMessageBox.Ok)
+        action_button = None
+        if presentation.action_label and presentation.action_url:
+            action_button = dialog.addButton(presentation.action_label, QMessageBox.ActionRole)
+        dialog.exec()
+        if action_button is not None and dialog.clickedButton() is action_button:
+            QDesktopServices.openUrl(QUrl(presentation.action_url))
+
+    @Slot()
+    def _task_cleanup(self) -> None:
+        self.system.set_status_callback(None)
+        self.system.control.set_activity_callback(None)
+        if self._thread is not None:
+            self._thread.deleteLater()
+        self._worker = None
+        self._thread = None
+        self._set_action_buttons(True)
+        self.stop_agent_button.setEnabled(False)
+        if self._close_after_stop:
+            self.monitor.finish("Stopped")
+            QTimer.singleShot(0, self.close)
+        elif self._skip_after_stop:
+            job_id, self._skip_after_stop = self._skip_after_stop, ""
             try:
-                if edited is None:
-                    self.log_message("Popup editor closed without Save; continuing with generated text.")
-                else:
-                    self.log_message("Popup editor saved; resuming automation with edited text.")
-            except Exception:
-                pass
-        except Exception:
-            # Swallow polling errors to avoid spamming logs
-            pass
+                if self.repository.get_job(job_id).status != ApplicationStatus.SUBMITTED:
+                    self.system.skip(job_id)
+                self.refresh_jobs(job_id)
+                if self.repository.workflow().get("active"):
+                    QTimer.singleShot(0, self.discover_jobs)
+            except Exception as exc:
+                QMessageBox.warning(self, "Could not skip", str(exc))
+
+    @Slot(str)
+    def _agent_status_changed(self, message: str) -> None:
+        if self._thread is not None:
+            self.monitor.set_status(message)
+            self.statusBar().showMessage(message.replace("\n", " — "))
+
+    @Slot()
+    def stop_agent(self) -> None:
+        if self._thread is not None:
+            self.stop_agent_button.setEnabled(False)
+            self.monitor.stopping()
+            self.system.request_stop()
+
+    @Slot(bool)
+    def pause_agent(self, paused: bool) -> None:
+        if self._thread is not None:
+            self.system.set_paused(paused)
+
+    @Slot()
+    def skip_current_agent(self) -> None:
+        job_id = self.repository.workflow().get("current_job_id")
+        if not job_id:
+            self.monitor.set_status("No current workflow job to skip yet.")
+            return
+        if self._thread is not None:
+            self._skip_after_stop = job_id
+            self.stop_agent()
+        else:
+            self.refresh_jobs(job_id)
+            self.skip_selected()
+
+    @Slot()
+    def run_from_monitor(self) -> None:
+        if self._thread is not None:
+            return
+        workflow = self.repository.workflow()
+        job_id = workflow.get("current_job_id") if workflow.get("active") else None
+        if not job_id:
+            self.discover_jobs()
+            return
+        self.refresh_jobs(job_id)
+        job = self.repository.get_job(job_id)
+        if job.status == ApplicationStatus.REVIEW:
+            if self.settings.auto_apply_suitable_jobs:
+                self.discover_jobs()
+                return
+            self.showNormal()
+            self.activateWindow()
+            self.apply_selected()
+            return
+        try:
+            pending = self.repository.application(job_id).get("pending_question")
+        except KeyError:
+            pending = None
+        if pending:
+            self.showNormal()
+            self.activateWindow()
+            self.resume_selected()
+        elif job.status in {
+            ApplicationStatus.APPROVED,
+            ApplicationStatus.PREPARING,
+            ApplicationStatus.APPLYING,
+            ApplicationStatus.FAILED,
+            ApplicationStatus.SUBMITTING,
+        }:
+            self.retry_current()
+        else:
+            self.discover_jobs()
+
+    @Slot()
+    def show_monitor(self) -> None:
+        self.monitor.show()
+
+    def closeEvent(self, event: QCloseEvent) -> None:
+        if self._thread is not None:
+            self._close_after_stop = True
+            self.stop_agent()
+            event.ignore()
+        else:
+            self.monitor.close()
+            event.accept()
+
+    def _set_action_buttons(self, enabled: bool) -> None:
+        for button in (
+            *self._job_buttons(),
+            self.add_document_button,
+            self.detect_documents_button,
+            self.delete_document_button,
+            self.save_settings_button,
+            self.save_profile_button,
+            self.save_documents_button,
+            self.save_preferences_button,
+            self.save_cover_prompt_button,
+        ):
+            button.setEnabled(enabled)
+        self.knowledge_editor.setEnabled(enabled)
+
+    @Slot(str)
+    def log(self, message: str) -> None:
+        secrets = [os.environ.get("OPENAI_API_KEY", "")]
+        if hasattr(self, "api_key_edit"):
+            secrets.append(self.api_key_edit.text().strip())
+        for secret in secrets:
+            if secret:
+                message = message.replace(secret, "[REDACTED]")
+        message = re.sub(r"sk-[A-Za-z0-9_-]{8,}", "[REDACTED]", message)
+        message = " ".join(message.split())
+        self.logs.appendPlainText(f"[{datetime.now().astimezone().strftime('%H:%M:%S')}] {message}")
+        self.statusBar().showMessage(message, 10000)
 
 
-# If this module is run directly, create and show the window (useful for testing)
 if __name__ == "__main__":
-    from PySide6.QtWidgets import QApplication
-    import sys
-
     app = QApplication(sys.argv)
-    w = MainWindow()
-    w.show()
+    window = MainWindow()
+    window.show()
     sys.exit(app.exec())

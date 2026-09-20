@@ -1,0 +1,13 @@
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "BLE", "S", "RUF"]
+ignore = ["E501"] # Formatting leaves long user-facing strings and SQL readable.
+
+[tool.ruff.lint.per-file-ignores]
+"main_window.py" = ["BLE001"] # GUI error boundaries must surface all worker/config failures.
+"backend/agents/orchestrator.py" = ["BLE001", "S110"] # Preserve the original workflow error while best-effort persistence may also fail.
+"backend/repository.py" = ["S608"] # Dynamic fragments are internal allow-listed column names, never user SQL.
+"tests/**" = ["S101"]
