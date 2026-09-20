@@ -1,6 +1,19 @@
 {
-  "schema_version": 2,
+  "schema_version": 3,
   "facts": {
+    "personal_info": {
+      "full_name": "",
+      "email": "",
+      "phone": "",
+      "address": "",
+      "city": "",
+      "province_or_state": "",
+      "postal_or_zip_code": "",
+      "country": "",
+      "linkedin_url": "",
+      "github_url": "",
+      "portfolio_url": ""
+    },
     "screening_answers": []
   }
 }

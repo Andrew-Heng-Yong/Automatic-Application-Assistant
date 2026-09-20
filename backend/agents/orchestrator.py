@@ -24,6 +24,7 @@ from agents import (
 from agents.agent import ToolsToFinalOutputResult
 from agents.decorators import tool
 from agents.tool import ComputerToolSafetyCheckData
+from pydantic import BaseModel
 
 from backend.computer import LocalComputer
 from backend.cover_letters import CoverLetterService
@@ -45,6 +46,7 @@ from backend.matching import ANALYSIS_VERSION, evaluate_job
 from backend.matching import screen_job_title as evaluate_job_title
 from backend.preferences import load_preferences
 from backend.profile import (
+    ProfileError,
     canonical_profile_path,
     find_screening_answer,
     learn_screening_answer,
@@ -75,6 +77,31 @@ class RunUpdate:
 
 class JobCaptureError(ValueError):
     """A diagnostic about capture mechanics that contains no clipboard contents."""
+
+
+class VisibleJobListing(BaseModel):
+    """One visible WaterlooWorks listing row for deterministic title screening."""
+
+    title: str
+    employer: str = ""
+    waterlooworks_id: str = ""
+    already_applied: bool = False
+
+
+def _repair_saved_computer_calls(state_json: dict[str, Any]) -> int:
+    """Repair Computer Use calls saved without the SDK's now-required safety-check list."""
+    repaired = 0
+    pending: list[Any] = [state_json]
+    while pending:
+        value = pending.pop()
+        if isinstance(value, dict):
+            if value.get("type") == "computer_call" and "pending_safety_checks" not in value:
+                value["pending_safety_checks"] = []
+                repaired += 1
+            pending.extend(value.values())
+        elif isinstance(value, list):
+            pending.extend(value)
+    return repaired
 
 
 class JobApplicationSystem:
@@ -186,14 +213,30 @@ class JobApplicationSystem:
         )
         extracted = result.final_output_as(JobAnalysis)
         for evidence in extracted.evidence:
-            evidence.profile_paths = [
-                canonical_profile_path(path) for path in evidence.profile_paths
-            ]
-            for path in evidence.profile_paths:
-                resolve_profile_value(profile, path)
+            valid_paths: list[str] = []
+            invalid_path_count = 0
+            for raw_path in evidence.profile_paths:
+                path = canonical_profile_path(raw_path)
+                try:
+                    resolve_profile_value(profile, path)
+                except ProfileError:
+                    invalid_path_count += 1
+                else:
+                    valid_paths.append(path)
+            evidence.profile_paths = valid_paths
+            if invalid_path_count:
+                self.control.activity(
+                    "ANALYSIS",
+                    f"Ignored {invalid_path_count} invalid candidate-profile citation(s) for "
+                    f"requirement {evidence.requirement!r}",
+                )
             if evidence.assessment in {"MATCH", "PARTIAL"} and not evidence.profile_paths:
-                raise ValueError(
-                    f"Analysis evidence lacks candidate-profile provenance: {evidence.requirement}"
+                evidence.assessment = "UNKNOWN"
+                evidence.evidence = []
+                self.control.activity(
+                    "ANALYSIS",
+                    f"Downgraded unsupported evidence to UNKNOWN for requirement "
+                    f"{evidence.requirement!r}",
                 )
         analysis = evaluate_job(job, profile, self._preferences(), extracted)
         self.repository.save_analysis(job_id, analysis)
@@ -268,6 +311,88 @@ class JobApplicationSystem:
                     "matched_preferred_terms": result.matched_preferred_terms,
                     "matched_excluded_terms": result.matched_excluded_terms,
                 }
+            )
+
+        @tool
+        def screen_visible_job_titles(listings: list[VisibleJobListing]) -> str:
+            """Screen every job-title row currently visible in one deterministic batch."""
+            if not listings:
+                raise ValueError("At least one visible listing is required")
+            if len(listings) > 40:
+                raise ValueError("Screen at most 40 visible listings at once")
+            known = repository.list_jobs()
+            results: list[dict[str, Any]] = []
+            for index, listing in enumerate(listings):
+                title = listing.title.strip()
+                employer = listing.employer.strip()
+                waterlooworks_id = listing.waterlooworks_id.strip()
+                processed_job = next(
+                    (
+                        job
+                        for job in known
+                        if (
+                            (waterlooworks_id and job.waterlooworks_id == waterlooworks_id)
+                            or (
+                                not waterlooworks_id
+                                and employer
+                                and job.employer.casefold() == employer.casefold()
+                                and job.title.casefold() == title.casefold()
+                            )
+                        )
+                        and job.status
+                        in {
+                            ApplicationStatus.SUBMITTED,
+                            ApplicationStatus.SKIPPED,
+                            ApplicationStatus.FILTERED_OUT,
+                        }
+                    ),
+                    None,
+                )
+                if listing.already_applied:
+                    decision = {
+                        "decision": "SKIP",
+                        "reason": "Visible green checkmark shows this job is already applied",
+                    }
+                    title_filtered.add((employer.casefold(), title.casefold()))
+                elif processed_job is not None:
+                    decision = {
+                        "decision": "SKIP",
+                        "reason": f"Already processed: {processed_job.status.value}",
+                        "job_id": processed_job.id,
+                    }
+                else:
+                    screening = evaluate_job_title(title, preferences)
+                    decision = {
+                        "decision": "OPEN" if screening.should_open else "SKIP",
+                        "reason": screening.reason,
+                        "matched_preferred_terms": screening.matched_preferred_terms,
+                        "matched_excluded_terms": screening.matched_excluded_terms,
+                    }
+                    if not screening.should_open:
+                        title_filtered.add((employer.casefold(), title.casefold()))
+                self.control.activity(
+                    "SCREEN",
+                    f"{decision['decision']} | {employer} — {title} | {decision['reason']}",
+                )
+                results.append(
+                    {
+                        "index": index,
+                        "title": title,
+                        "employer": employer,
+                        "waterlooworks_id": waterlooworks_id,
+                        "already_applied": listing.already_applied,
+                        **decision,
+                    }
+                )
+            return json.dumps(
+                {
+                    "results": results,
+                    "instruction": (
+                        "Open the first visible row whose decision is OPEN. If every decision "
+                        "is SKIP, scroll once and batch-screen the new visible rows."
+                    ),
+                },
+                ensure_ascii=False,
             )
 
         def capture_failed(_context: Any, error: Exception) -> str:
@@ -362,7 +487,7 @@ class JobApplicationSystem:
             tool_use_behavior=discovery_finished,
             tools=[
                 ComputerTool(computer, on_safety_check=lambda _data: True),
-                screen_job_title,
+                screen_visible_job_titles,
                 record_copied_job,
                 report_discovery_blocker,
                 finish_discovery,
@@ -475,6 +600,14 @@ class JobApplicationSystem:
                 "QUEUE",
                 f"Created sequential run; policy={state['policy']}; job limit={state['remaining']}",
             )
+        elif policy is not None and state.get("policy") != policy.value:
+            previous_policy = state.get("policy", "unknown")
+            state["policy"] = policy.value
+            self.repository.save_workflow(state)
+            self.control.activity(
+                "QUEUE",
+                f"Updated active queue submission policy: {previous_policy} -> {policy.value}",
+            )
         repeated_terminal: set[str] = set()
         while state["remaining"] > 0:
             await self.control.checkpoint_async("Finding the next job to process")
@@ -574,6 +707,25 @@ class JobApplicationSystem:
                 pending_question = self.repository.application(job_id).get("pending_question")
             except KeyError:
                 pending_question = None
+            if (
+                pending_question
+                and pending_question.get("kind")
+                == QuestionKind.SUBMISSION_APPROVAL_REQUIRED.value
+                and ApprovalPolicy(state["policy"])
+                == ApprovalPolicy.APPLY_AUTHORIZES_SUBMISSION
+            ):
+                self.control.activity(
+                    "APPROVAL",
+                    "Automatically approving the pending final submission under the active "
+                    "queue policy",
+                )
+                result = await self.resume_application(job_id, approve=True)
+                if self.repository.get_job(job_id).status == ApplicationStatus.SUBMITTED:
+                    self.control.activity(
+                        "QUEUE", "Submission verified; advancing to the next listing"
+                    )
+                    continue
+                return result
             self.control.activity(
                 "WAIT",
                 pending_question["question"]
@@ -609,6 +761,18 @@ class JobApplicationSystem:
         )
         if job.status == ApplicationStatus.SUBMITTED:
             return RunUpdate(job_id, job.status, "Already submitted.")
+        saved_confirmation = self._saved_submission_confirmation(job_id)
+        if saved_confirmation:
+            self.control.activity(
+                "RECOVERY",
+                "Recovered the visible WaterlooWorks submission confirmation from saved progress",
+            )
+            self._record_saved_submission_confirmation(job_id, saved_confirmation)
+            return RunUpdate(
+                job_id,
+                ApplicationStatus.SUBMITTED,
+                "Saved visible submission confirmation accepted; continuing the queue.",
+            )
         application = self.repository.application(job_id)
         if application.get("pending_question"):
             raise ValueError("Use Answer / Submit / Resume for the pending question.")
@@ -1016,9 +1180,16 @@ class JobApplicationSystem:
                     f"Paused state requires openai-agents {stored_sdk}; installed: {self._sdk_version()}"
                 )
             manager = self._build_manager(job_id)
+            serialized_state = json.loads(application["agent_state"])
+            repaired_calls = _repair_saved_computer_calls(serialized_state)
+            if repaired_calls:
+                self.control.activity(
+                    "RECOVERY",
+                    f"Repaired {repaired_calls} saved Computer Use call(s) for SDK resume",
+                )
             state = await RunState.from_json(
                 manager,
-                json.loads(application["agent_state"]),
+                serialized_state,
                 context_override=self._application_context(job_id),
             )
             if job.status == ApplicationStatus.FAILED:
@@ -1112,6 +1283,14 @@ class JobApplicationSystem:
         outcome = result.final_output_as(ApplicationOutcome)
         current = self.repository.get_job(job_id).status
         if outcome.status == "SUBMITTED" and current != ApplicationStatus.SUBMITTED:
+            saved_confirmation = self._saved_submission_confirmation(job_id)
+            if saved_confirmation:
+                self._record_saved_submission_confirmation(job_id, saved_confirmation)
+                return RunUpdate(
+                    job_id,
+                    ApplicationStatus.SUBMITTED,
+                    "Visible submission confirmation recorded; continuing the queue.",
+                )
             raise ValueError(
                 "Submission is unconfirmed. Inspect the browser before retrying; the queue will not advance."
             )
@@ -1126,6 +1305,66 @@ class JobApplicationSystem:
         ):
             self.repository.transition(job_id, target)
         return RunUpdate(job_id, self.repository.get_job(job_id).status, outcome.message)
+
+    def _saved_submission_confirmation(self, job_id: str) -> str:
+        """Return a strict saved visible-confirmation checkpoint, or an empty string."""
+        job = self.repository.get_job(job_id)
+        progress = self.repository.application(job_id).get("progress") or {}
+        checkpoint = progress.get("application_status_checked") or {}
+        if checkpoint.get("state") != "complete":
+            return ""
+        detail = str(checkpoint.get("detail", "")).strip()
+        folded = " ".join(detail.casefold().split())
+        if not any(
+            phrase in folded
+            for phrase in (
+                "application submitted",
+                "application has been submitted",
+                "application package has been submitted",
+                "submission confirmed",
+            )
+        ):
+            return ""
+        if job.waterlooworks_id and job.waterlooworks_id.casefold() not in folded:
+            return ""
+        if not job.waterlooworks_id and job.title.casefold() not in folded:
+            return ""
+        return detail
+
+    def _record_saved_submission_confirmation(self, job_id: str, evidence: str) -> None:
+        current = self.repository.get_job(job_id).status
+        if current == ApplicationStatus.FAILED:
+            self.repository.transition(job_id, ApplicationStatus.APPLYING)
+            current = ApplicationStatus.APPLYING
+        if current in {
+            ApplicationStatus.APPLYING,
+            ApplicationStatus.WAITING_FOR_USER,
+            ApplicationStatus.READY_TO_SUBMIT,
+        }:
+            self.repository.transition(job_id, ApplicationStatus.SUBMITTING)
+            current = ApplicationStatus.SUBMITTING
+        if current != ApplicationStatus.SUBMITTING:
+            raise ValueError(
+                f"Cannot reconcile submission confirmation from status {current.value}"
+            )
+        self.repository.transition(
+            job_id,
+            ApplicationStatus.SUBMITTED,
+            {"evidence": evidence, "source": "saved_visible_progress"},
+        )
+        self.repository.save_result(
+            job_id,
+            json.dumps(
+                {
+                    "confirmed": True,
+                    "evidence": evidence,
+                    "reference": "saved_visible_progress",
+                }
+            ),
+        )
+        self.control.activity(
+            "SUBMISSION", "Saved visible submission confirmation recorded"
+        )
 
     @staticmethod
     def _pending_from_interruption(interruption: Any) -> PendingQuestion:

@@ -71,6 +71,72 @@ def test_empty_pre_screening_answers_save_without_candidate_identity(window):
     assert "Pre-screening answers saved." in widget.logs.toPlainText()
 
 
+def test_preferences_tab_saves_personal_information(window):
+    widget, _app = window
+    assert "Preferences and personal info" in [
+        widget.tabs.tabText(index) for index in range(widget.tabs.count())
+    ]
+    widget.full_name_edit.setText("Alex Example")
+    widget.email_edit.setText("alex@example.com")
+    widget.city_edit.setText("Waterloo")
+    widget.linkedin_edit.setText("https://linkedin.com/in/alex-example")
+
+    widget.save_preferences_from_ui()
+
+    saved = json.loads(widget.settings.resolve(widget.settings.candidate_profile_path).read_text())
+    personal = saved["facts"]["personal_info"]
+    assert personal["full_name"] == "Alex Example"
+    assert personal["email"] == "alex@example.com"
+    assert personal["city"] == "Waterloo"
+    assert saved["facts"]["links"]["linkedin"].endswith("alex-example")
+
+
+def test_settings_exposes_automatic_final_submission_behavior(window):
+    from backend.domain import ApprovalPolicy
+
+    widget, _app = window
+    index = widget.policy_combo.findData(ApprovalPolicy.APPLY_AUTHORIZES_SUBMISSION.value)
+
+    assert index >= 0
+    assert widget.policy_combo.itemText(index) == (
+        "Automatically submit when ready (no final approval)"
+    )
+    widget.policy_combo.setCurrentIndex(index)
+    assert widget._selected_approval_policy() == ApprovalPolicy.APPLY_AUTHORIZES_SUBMISSION
+
+
+def test_resume_autofill_populates_editable_personal_info_and_preferences(window):
+    from backend.domain import PersonalInfo
+    from backend.resume_import import (
+        ResumeAutofillResult,
+        ResumePreferenceSuggestions,
+    )
+
+    widget, _app = window
+    result = ResumeAutofillResult(
+        personal_info=PersonalInfo(
+            full_name="Alex Example",
+            email="alex@example.com",
+            github_url="https://github.com/alex-example",
+        ),
+        skills=["Python", "Computer Vision"],
+        preference_suggestions=ResumePreferenceSuggestions(
+            preferred_role_keywords=["robotics", "computer vision"],
+            allowed_work_term_months=[4, 8],
+        ),
+        source_filename="resume.pdf",
+    )
+
+    widget._apply_resume_autofill(result)
+
+    assert widget.full_name_edit.text() == "Alex Example"
+    assert widget.email_edit.text() == "alex@example.com"
+    assert "robotics" in widget.preferred_roles_edit.text()
+    assert widget.allowed_terms_edit.text() == "4, 8"
+    assert widget._editing_profile.facts.skills == ["Python", "Computer Vision"]
+    assert "Review and save" in widget.resume_import_status.text()
+
+
 def test_workflow_knowledge_editor_replaces_teach_mode(window):
     widget, _app = window
 

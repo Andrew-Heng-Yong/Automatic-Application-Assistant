@@ -4,7 +4,7 @@ import json
 
 import pytest
 
-from backend.domain import CandidateProfile
+from backend.domain import CandidateProfile, PersonalInfo
 from backend.profile import (
     ProfileError,
     canonical_profile_path,
@@ -46,6 +46,37 @@ def test_model_payload_prefix_is_normalized_for_profile_provenance():
     assert canonical_profile_path(path) == "facts.screening_answers[0].answer"
     assert resolve_profile_value(profile, path) == "Yes"
     assert resolve_profile_value(profile, f"$.{path}") == "Yes"
+
+
+def test_json_pointer_profile_provenance_is_normalized_and_resolved():
+    profile = CandidateProfile.model_validate(
+        {"facts": {"skills": ["Python", "C#", ".NET", "SQL", "Git"]}}
+    )
+    path = "/candidate_profile/facts/skills/4"
+
+    assert canonical_profile_path(path) == "facts.skills[4]"
+    assert resolve_profile_value(profile, path) == "Git"
+    assert resolve_profile_value(profile, f"#{path}") == "Git"
+
+
+def test_profile_fact_path_without_facts_wrapper_is_resolved():
+    profile = CandidateProfile.model_validate(
+        {
+            "facts": {
+                "projects": [
+                    {
+                        "name": "Robot",
+                        "description": "A robot project",
+                        "highlights": ["Built autonomous navigation"],
+                    }
+                ]
+            }
+        }
+    )
+    path = "projects[0].highlights[0]"
+
+    assert canonical_profile_path(path) == "facts.projects[0].highlights[0]"
+    assert resolve_profile_value(profile, path) == "Built autonomous navigation"
 
 
 def test_only_approved_exact_screening_answers_are_reused():
@@ -136,3 +167,20 @@ def test_legacy_top_level_screening_answers_are_migrated():
     data["screening_answers"] = answers
     profile = CandidateProfile.model_validate(data)
     assert profile.facts.screening_answers[0].answer == "Yes"
+
+
+def test_personal_info_round_trips_in_candidate_profile(tmp_path):
+    path = tmp_path / "candidate_profile.json"
+    profile = CandidateProfile()
+    profile.facts.personal_info = PersonalInfo(
+        full_name="Alex Example",
+        email="alex@example.com",
+        city="Waterloo",
+    )
+
+    save_profile(profile, path)
+    restored = load_profile(path)
+
+    assert restored.schema_version == 3
+    assert restored.facts.personal_info.full_name == "Alex Example"
+    assert restored.facts.personal_info.city == "Waterloo"

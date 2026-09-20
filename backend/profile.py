@@ -5,6 +5,7 @@ import re
 from pathlib import Path
 
 from backend.domain import CandidateProfile, ScreeningAnswer
+from backend.domain.models import CandidateFacts
 
 
 class ProfileError(ValueError):
@@ -84,12 +85,30 @@ def profile_for_agent(profile: CandidateProfile) -> str:
 
 
 def canonical_profile_path(json_path: str) -> str:
-    """Normalize model-produced paths to the profile's canonical ``facts.*`` root."""
+    """Normalize dotted, JSONPath, or JSON Pointer paths to the ``facts.*`` root."""
     normalized = json_path.strip()
+    if normalized.startswith("#/"):
+        normalized = normalized[1:]
+    if normalized.startswith("/"):
+        pointer_tokens = [
+            token.replace("~1", "/").replace("~0", "~")
+            for token in normalized.split("/")[1:]
+            if token
+        ]
+        if pointer_tokens and pointer_tokens[0] == "candidate_profile":
+            pointer_tokens.pop(0)
+        if not pointer_tokens:
+            return ""
+        normalized = pointer_tokens[0]
+        for token in pointer_tokens[1:]:
+            normalized += f"[{token}]" if token.isdigit() else f".{token}"
     if normalized.startswith("$."):
         normalized = normalized[2:]
     if normalized.startswith("candidate_profile."):
         normalized = normalized.removeprefix("candidate_profile.")
+    root_match = re.match(r"[^.\[\]]+", normalized)
+    if root_match and root_match.group(0) in CandidateFacts.model_fields:
+        normalized = f"facts.{normalized}"
     return normalized
 
 

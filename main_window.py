@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
     QDialogButtonBox,
     QFileDialog,
     QFormLayout,
+    QGroupBox,
     QHBoxLayout,
     QHeaderView,
     QLabel,
@@ -26,6 +27,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
+    QScrollArea,
     QSpinBox,
     QSplitter,
     QTableWidget,
@@ -47,12 +49,14 @@ from backend.domain import (
     DocumentLibrary,
     DocumentMetadata,
     JobPreferences,
+    PersonalInfo,
     QuestionKind,
 )
 from backend.errors import present_agent_error
 from backend.preferences import save_preferences
 from backend.profile import save_profile
 from backend.repository import ApplicationRepository
+from backend.resume_import import ResumeAutofillResult, ResumeAutofillService
 from backend.secrets import current_api_key, save_api_key
 from backend.settings import load_settings, save_settings
 from backend.workflow_knowledge import WorkflowKnowledgeStore
@@ -65,6 +69,14 @@ MODEL_CHOICES = (
     ("GPT-6 Astra", "gpt-6-astra"),
 )
 MODEL_ALIASES = {"gpt-5.6": "gpt-5.6-sol"}
+APPROVAL_POLICY_CHOICES = (
+    ("Ask before final submission", ApprovalPolicy.APPROVE_THEN_SUBMIT),
+    (
+        "Automatically submit when ready (no final approval)",
+        ApprovalPolicy.APPLY_AUTHORIZES_SUBMISSION,
+    ),
+    ("Prepare only (never submit)", ApprovalPolicy.PREPARE_ONLY),
+)
 
 
 class TaskWorker(QObject):
@@ -114,12 +126,14 @@ class MainWindow(QMainWindow):
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setWindowTitle("WaterlooWorks Computer Use Agent")
-        self.resize(1480, 900)
+        self.setMinimumSize(1200, 760)
+        self.resize(1720, 960)
         self.settings = load_settings()
         self.repository = ApplicationRepository(self.settings.resolve(self.settings.database_path))
         self.system = JobApplicationSystem(self.settings, self.repository)
         self._thread: QThread | None = None
         self._worker: TaskWorker | None = None
+        self._task_completion_callback: Callable[[Any], None] | None = None
         self._skip_after_stop = ""
         self._close_after_stop = False
         self._build_ui()
@@ -298,7 +312,55 @@ class MainWindow(QMainWindow):
 
     def _build_preferences_tab(self) -> None:
         tab = QWidget()
-        layout = QFormLayout(tab)
+        layout = QVBoxLayout(tab)
+        explanation = QLabel(
+            "Edit application preferences and personal information. Auto-fill sends the chosen "
+            "resume to the selected OpenAI model and places extracted values here for review; "
+            "nothing is saved until you press Save."
+        )
+        explanation.setWordWrap(True)
+        layout.addWidget(explanation)
+
+        actions = QHBoxLayout()
+        self.resume_autofill_button = QPushButton("Auto-fill from resume with AI…")
+        self.resume_import_status = QLabel()
+        actions.addWidget(self.resume_autofill_button)
+        actions.addWidget(self.resume_import_status, 1)
+        layout.addLayout(actions)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        content = QWidget()
+        content_layout = QVBoxLayout(content)
+
+        personal_group = QGroupBox("Personal information")
+        personal_layout = QFormLayout(personal_group)
+        self.full_name_edit = QLineEdit()
+        self.email_edit = QLineEdit()
+        self.phone_edit = QLineEdit()
+        self.address_edit = QLineEdit()
+        self.city_edit = QLineEdit()
+        self.province_edit = QLineEdit()
+        self.postal_code_edit = QLineEdit()
+        self.country_edit = QLineEdit()
+        self.linkedin_edit = QLineEdit()
+        self.github_edit = QLineEdit()
+        self.portfolio_edit = QLineEdit()
+        personal_layout.addRow("Full name", self.full_name_edit)
+        personal_layout.addRow("Email", self.email_edit)
+        personal_layout.addRow("Phone", self.phone_edit)
+        personal_layout.addRow("Street address", self.address_edit)
+        personal_layout.addRow("City", self.city_edit)
+        personal_layout.addRow("Province / state", self.province_edit)
+        personal_layout.addRow("Postal / ZIP code", self.postal_code_edit)
+        personal_layout.addRow("Country", self.country_edit)
+        personal_layout.addRow("LinkedIn", self.linkedin_edit)
+        personal_layout.addRow("GitHub", self.github_edit)
+        personal_layout.addRow("Portfolio", self.portfolio_edit)
+        content_layout.addWidget(personal_group)
+
+        preferences_group = QGroupBox("Job preferences")
+        preferences_layout = QFormLayout(preferences_group)
         self.preferred_locations_edit = QLineEdit()
         self.allowed_locations_edit = QLineEdit()
         self.excluded_locations_edit = QLineEdit()
@@ -312,20 +374,26 @@ class MainWindow(QMainWindow):
         self.remote_check = QCheckBox("Prefer remote")
         self.hybrid_check = QCheckBox("Prefer hybrid")
         self.generate_cover_check = QCheckBox("Generate cover letters when required")
-        self.save_preferences_button = QPushButton("Validate and save preferences.json")
-        layout.addRow("Preferred locations", self.preferred_locations_edit)
-        layout.addRow("Allowed locations", self.allowed_locations_edit)
-        layout.addRow("Excluded locations", self.excluded_locations_edit)
-        layout.addRow("Preferred title/role words to open", self.preferred_roles_edit)
-        layout.addRow("Excluded title/role words to skip", self.excluded_roles_edit)
-        layout.addRow("Allowed work-term months", self.allowed_terms_edit)
-        layout.addRow("Auto-skip below", self.auto_skip_spin)
-        layout.addRow("Show for review above", self.review_spin)
-        layout.addRow(self.remote_check)
-        layout.addRow(self.hybrid_check)
-        layout.addRow(self.generate_cover_check)
-        layout.addRow(self.save_preferences_button)
-        self.tabs.addTab(tab, "Preferences")
+        preferences_layout.addRow("Preferred locations", self.preferred_locations_edit)
+        preferences_layout.addRow("Allowed locations", self.allowed_locations_edit)
+        preferences_layout.addRow("Excluded locations", self.excluded_locations_edit)
+        preferences_layout.addRow("Preferred title/role words to open", self.preferred_roles_edit)
+        preferences_layout.addRow("Excluded title/role words to skip", self.excluded_roles_edit)
+        preferences_layout.addRow("Allowed work-term months", self.allowed_terms_edit)
+        preferences_layout.addRow("Auto-skip below", self.auto_skip_spin)
+        preferences_layout.addRow("Show for review above", self.review_spin)
+        preferences_layout.addRow(self.remote_check)
+        preferences_layout.addRow(self.hybrid_check)
+        preferences_layout.addRow(self.generate_cover_check)
+        content_layout.addWidget(preferences_group)
+        content_layout.addStretch(1)
+        scroll.setWidget(content)
+        layout.addWidget(scroll, 1)
+
+        self.save_preferences_button = QPushButton("Save preferences and personal info")
+        layout.addWidget(self.save_preferences_button)
+        self.tabs.addTab(tab, "Preferences and personal info")
+        self.resume_autofill_button.clicked.connect(self.auto_fill_from_resume)
         self.save_preferences_button.clicked.connect(self.save_preferences_from_ui)
 
     def _build_cover_tab(self) -> None:
@@ -358,7 +426,12 @@ class MainWindow(QMainWindow):
         self.api_key_edit.setEchoMode(QLineEdit.EchoMode.Password)
         self.show_api_key_check = QCheckBox("Show API key")
         self.policy_combo = QComboBox()
-        self.policy_combo.addItems([policy.value for policy in ApprovalPolicy])
+        for label, policy in APPROVAL_POLICY_CHOICES:
+            self.policy_combo.addItem(label, policy.value)
+        self.policy_combo.setToolTip(
+            "Automatic submission does not ask for final human approval. Unknown factual "
+            "questions and browser blockers still pause."
+        )
         self.profile_edit = QLineEdit()
         self.preferences_path_edit = QLineEdit()
         self.documents_path_edit = QLineEdit()
@@ -374,7 +447,7 @@ class MainWindow(QMainWindow):
         layout.addRow("OpenAI model", self.model_combo)
         layout.addRow("OpenAI API key (saved locally)", self.api_key_edit)
         layout.addRow(self.show_api_key_check)
-        layout.addRow("Approval policy", self.policy_combo)
+        layout.addRow("Submission behavior", self.policy_combo)
         layout.addRow("Pre-screening answers file", self.profile_edit)
         layout.addRow("Preferences", self.preferences_path_edit)
         layout.addRow("Document metadata", self.documents_path_edit)
@@ -452,6 +525,12 @@ class MainWindow(QMainWindow):
         pattern = r"[,\n]" if separator == "," else r"[;\n]"
         return [item.strip() for item in re.split(pattern, value) if item.strip()]
 
+    def _selected_approval_policy(self) -> ApprovalPolicy:
+        value = self.policy_combo.currentData()
+        if not isinstance(value, str):
+            value = self.policy_combo.currentText()
+        return ApprovalPolicy(value)
+
     def _load_settings_widgets(self) -> None:
         configured_model = self.settings.model
         displayed_model = MODEL_ALIASES.get(configured_model, configured_model)
@@ -461,7 +540,8 @@ class MainWindow(QMainWindow):
             model_index = self.model_combo.count() - 1
         self.model_combo.setCurrentIndex(model_index)
         self.api_key_edit.setText(current_api_key(self.settings.resolve(".env")))
-        self.policy_combo.setCurrentText(self.settings.approval_policy.value)
+        policy_index = self.policy_combo.findData(self.settings.approval_policy.value)
+        self.policy_combo.setCurrentIndex(max(0, policy_index))
         self.profile_edit.setText(self.settings.candidate_profile_path)
         self.preferences_path_edit.setText(self.settings.preferences_path)
         self.documents_path_edit.setText(self.settings.documents_metadata_path)
@@ -492,6 +572,7 @@ class MainWindow(QMainWindow):
         else:
             self._editing_profile = CandidateProfile()
         facts = self._editing_profile.facts
+        self._show_personal_info(facts.personal_info)
         self.screening_table.setRowCount(0)
         for item in facts.screening_answers:
             self._append_screening_row(
@@ -501,6 +582,49 @@ class MainWindow(QMainWindow):
                 item.notes,
                 item.learned,
             )
+
+    def _show_personal_info(self, personal: PersonalInfo) -> None:
+        self.full_name_edit.setText(personal.full_name)
+        self.email_edit.setText(personal.email)
+        self.phone_edit.setText(personal.phone)
+        self.address_edit.setText(personal.address)
+        self.city_edit.setText(personal.city)
+        self.province_edit.setText(personal.province_or_state)
+        self.postal_code_edit.setText(personal.postal_or_zip_code)
+        self.country_edit.setText(personal.country)
+        self.linkedin_edit.setText(personal.linkedin_url)
+        self.github_edit.setText(personal.github_url)
+        self.portfolio_edit.setText(personal.portfolio_url)
+
+    def _personal_info_from_ui(self) -> PersonalInfo:
+        return PersonalInfo(
+            full_name=self.full_name_edit.text().strip(),
+            email=self.email_edit.text().strip(),
+            phone=self.phone_edit.text().strip(),
+            address=self.address_edit.text().strip(),
+            city=self.city_edit.text().strip(),
+            province_or_state=self.province_edit.text().strip(),
+            postal_or_zip_code=self.postal_code_edit.text().strip(),
+            country=self.country_edit.text().strip(),
+            linkedin_url=self.linkedin_edit.text().strip(),
+            github_url=self.github_edit.text().strip(),
+            portfolio_url=self.portfolio_edit.text().strip(),
+        )
+
+    def _profile_with_personal_info_from_ui(self) -> CandidateProfile:
+        updated = self._editing_profile.model_copy(deep=True)
+        personal = self._personal_info_from_ui()
+        updated.facts.personal_info = personal
+        for key, value in {
+            "linkedin": personal.linkedin_url,
+            "github": personal.github_url,
+            "portfolio": personal.portfolio_url,
+        }.items():
+            if value:
+                updated.facts.links[key] = value
+            else:
+                updated.facts.links.pop(key, None)
+        return CandidateProfile.model_validate(updated.model_dump(mode="python"))
 
     def _append_screening_row(
         self,
@@ -679,12 +803,121 @@ class MainWindow(QMainWindow):
             number += 1
         return candidate
 
+    def auto_fill_from_resume(self) -> None:
+        if not current_api_key(self.settings.resolve(".env")):
+            QMessageBox.warning(
+                self,
+                "API key required",
+                "Add and save an OpenAI API key in Settings before using resume auto-fill.",
+            )
+            return
+        manager = self._document_manager()
+        initial_path = manager.documents_root
+        try:
+            resumes = [
+                item
+                for item in self._document_library_from_ui().documents
+                if item.type == "resume" and item.active
+            ]
+            if resumes:
+                initial_path = manager.path_for(resumes[0])
+        except (OSError, ValueError) as exc:
+            self.log(f"Could not preselect the configured resume: {exc}")
+        filename, _selected_filter = QFileDialog.getOpenFileName(
+            self,
+            "Choose resume to analyze",
+            str(initial_path),
+            "Resume files (*.pdf *.doc *.docx *.rtf *.odt *.txt);;All files (*)",
+        )
+        if not filename:
+            return
+        selected_model = self.model_combo.currentData()
+        model = selected_model if isinstance(selected_model, str) else self.settings.model
+        service = ResumeAutofillService(
+            model,
+            tracing_enabled=self.tracing_check.isChecked(),
+            trace_include_sensitive_data=self.sensitive_tracing_check.isChecked(),
+        )
+        self.resume_import_status.setText("Analyzing resume…")
+        self.run_task(
+            "Analyzing the selected resume for editable personal information and preferences…",
+            lambda: service.extract(filename),
+            "",
+            on_finished=self._apply_resume_autofill,
+        )
+
+    @staticmethod
+    def _merged_values(current: str, additions: list[str]) -> str:
+        values = [item.strip() for item in re.split(r"[,\n]", current) if item.strip()]
+        seen = {item.casefold() for item in values}
+        for item in additions:
+            cleaned = str(item).strip()
+            if cleaned and cleaned.casefold() not in seen:
+                values.append(cleaned)
+                seen.add(cleaned.casefold())
+        return ", ".join(values)
+
+    def _apply_resume_autofill(self, result: Any) -> None:
+        if not isinstance(result, ResumeAutofillResult):
+            raise TypeError("Resume auto-fill returned an unexpected result")
+        updated = self._editing_profile.model_copy(deep=True)
+        existing_personal = updated.facts.personal_info.model_dump(mode="python")
+        extracted_personal = result.personal_info.model_dump(mode="python")
+        updated.facts.personal_info = PersonalInfo.model_validate(
+            {
+                key: str(extracted_personal.get(key, "")).strip() or value
+                for key, value in existing_personal.items()
+            }
+        )
+        for field_name in ("education", "employment", "projects", "skills", "coursework"):
+            extracted = getattr(result, field_name)
+            if extracted:
+                setattr(updated.facts, field_name, extracted)
+        for key, value in {
+            "linkedin": updated.facts.personal_info.linkedin_url,
+            "github": updated.facts.personal_info.github_url,
+            "portfolio": updated.facts.personal_info.portfolio_url,
+        }.items():
+            if value:
+                updated.facts.links[key] = value
+        self._editing_profile = updated
+        self._show_personal_info(updated.facts.personal_info)
+
+        suggestions = result.preference_suggestions
+        self.preferred_locations_edit.setText(
+            self._merged_values(
+                self.preferred_locations_edit.text(), suggestions.preferred_locations
+            )
+        )
+        self.preferred_roles_edit.setText(
+            self._merged_values(
+                self.preferred_roles_edit.text(),
+                [
+                    *suggestions.preferred_role_keywords,
+                    *suggestions.preferred_role_categories,
+                ],
+            )
+        )
+        self.allowed_terms_edit.setText(
+            self._merged_values(
+                self.allowed_terms_edit.text(),
+                [str(value) for value in suggestions.allowed_work_term_months],
+            )
+        )
+        summary = (
+            f"Loaded {len(result.education)} education, {len(result.employment)} experience, "
+            f"{len(result.projects)} project, and {len(result.skills)} skill entries from "
+            f"{result.source_filename}. Review and save."
+        )
+        self.resume_import_status.setText(summary)
+        self.log(summary)
+
     def save_settings_from_ui(self) -> None:
         save_api_key(self.settings.resolve(".env"), self.api_key_edit.text())
         selected_model = self.model_combo.currentData()
         if isinstance(selected_model, str) and selected_model:
             self.settings.model = selected_model
-        self.settings.approval_policy = ApprovalPolicy(self.policy_combo.currentText())
+        self.settings.approval_policy = self._selected_approval_policy()
         self.settings.candidate_profile_path = (
             self.profile_edit.text().strip() or "candidate_profile.json"
         )
@@ -714,7 +947,7 @@ class MainWindow(QMainWindow):
 
     def save_profile_from_ui(self) -> None:
         try:
-            data = self._editing_profile.model_dump(mode="python")
+            data = self._profile_with_personal_info_from_ui().model_dump(mode="python")
             facts = data["facts"]
             screening_answers = []
             for row in range(self.screening_table.rowCount()):
@@ -766,9 +999,12 @@ class MainWindow(QMainWindow):
                 }
             )
             preferences = JobPreferences.model_validate(preferences.model_dump())
+            profile = self._profile_with_personal_info_from_ui()
             save_preferences(preferences, self.settings.resolve(self.settings.preferences_path))
+            save_profile(profile, self.settings.resolve(self.settings.candidate_profile_path))
             self._editing_preferences = preferences
-            self.log("Preferences validated and saved.")
+            self._editing_profile = profile
+            self.log("Preferences and personal information validated and saved.")
         except Exception as exc:
             QMessageBox.warning(self, "Invalid preferences", str(exc))
 
@@ -815,7 +1051,7 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Import failed", str(exc))
 
     def discover_jobs(self) -> None:
-        policy = ApprovalPolicy(self.policy_combo.currentText())
+        policy = self._selected_approval_policy()
         self.run_task(
             "Starting sequential queue. Keep the authenticated WaterlooWorks browser visible.",
             lambda: self.system.run_workflow_sync(policy),
@@ -977,7 +1213,7 @@ class MainWindow(QMainWindow):
                 "Analyze this job before authorizing an application.",
             )
             return
-        policy = ApprovalPolicy(self.policy_combo.currentText())
+        policy = self._selected_approval_policy()
         workflow = self.repository.workflow()
         if workflow.get("active") and workflow.get("current_job_id") == job_id:
             policy = ApprovalPolicy(workflow["policy"])
@@ -1046,16 +1282,26 @@ class MainWindow(QMainWindow):
             )
             return
         if pending["kind"] == "SUBMISSION_APPROVAL_REQUIRED":
-            approved = (
-                QMessageBox.question(
-                    self,
-                    "Final submission approval",
-                    pending["question"],
-                    QMessageBox.Yes | QMessageBox.No,
-                    QMessageBox.No,
+            if (
+                self._selected_approval_policy()
+                == ApprovalPolicy.APPLY_AUTHORIZES_SUBMISSION
+            ):
+                approved = True
+                self.log(
+                    "[APPROVAL] Automatically approving the pending final submission "
+                    "under the selected submission behavior."
                 )
-                == QMessageBox.Yes
-            )
+            else:
+                approved = (
+                    QMessageBox.question(
+                        self,
+                        "Final submission approval",
+                        pending["question"],
+                        QMessageBox.Yes | QMessageBox.No,
+                        QMessageBox.No,
+                    )
+                    == QMessageBox.Yes
+                )
             response = ""
         else:
             dialog = QDialog(self)
@@ -1099,6 +1345,7 @@ class MainWindow(QMainWindow):
         job_id: str,
         *,
         refresh_profile: bool = False,
+        on_finished: Callable[[Any], None] | None = None,
     ) -> None:
         if self._thread is not None:
             QMessageBox.information(self, "Agent busy", "Wait for the current operation to finish.")
@@ -1114,6 +1361,7 @@ class MainWindow(QMainWindow):
         self.monitor.start(message)
         self.stop_agent_button.setEnabled(True)
         self._refresh_profile_after_task = refresh_profile
+        self._task_completion_callback = on_finished
         self._set_action_buttons(False)
         thread = QThread(self)
         worker = TaskWorker(task, job_id)
@@ -1133,6 +1381,12 @@ class MainWindow(QMainWindow):
     @Slot(object, str)
     def _task_finished(self, value: Any, job_id: str) -> None:
         self.log(f"[RUN] Operation finished in {time.monotonic() - self._task_started_at:.1f}s")
+        if self._task_completion_callback is not None:
+            try:
+                self._task_completion_callback(value)
+            except Exception as exc:
+                self.log(f"Could not apply operation result: {exc}")
+                QMessageBox.warning(self, "Could not apply result", str(exc))
         job_id = getattr(value, "job_id", "") or job_id
         if isinstance(value, RunUpdate):
             self.log(f"{value.status.value}: {value.message}")
@@ -1182,6 +1436,7 @@ class MainWindow(QMainWindow):
             self._thread.deleteLater()
         self._worker = None
         self._thread = None
+        self._task_completion_callback = None
         self._set_action_buttons(True)
         self.stop_agent_button.setEnabled(False)
         if self._close_after_stop:
@@ -1289,6 +1544,7 @@ class MainWindow(QMainWindow):
             self.save_settings_button,
             self.save_profile_button,
             self.save_documents_button,
+            self.resume_autofill_button,
             self.save_preferences_button,
             self.save_cover_prompt_button,
         ):

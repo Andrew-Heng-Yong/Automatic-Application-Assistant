@@ -13,6 +13,7 @@ from backend.domain import (
     JobAnalysis,
     JobCreate,
     JobPreferences,
+    MatchEvidence,
 )
 from backend.preferences import save_preferences
 from backend.profile import save_profile
@@ -57,6 +58,10 @@ def test_manager_uses_computer_tool_as_sole_ui_tool_and_keeps_approval_gate(tmp_
     assert callable(tools["request_final_submission"].needs_approval)
     assert asyncio.run(tools["request_final_submission"].needs_approval(None, {}, "call-1")) is True
     assert tools["request_user_input"].needs_approval is True
+    assert "click the visible text of its mapped" in manager.instructions
+    assert "Do not click the empty radio circle or Quick View" in manager.instructions
+    assert "click the exact visible option row" in manager.instructions
+    assert "Do not type the option, use keyboard selection" in manager.instructions
 
 
 def test_apply_authorizes_submission_policy_skips_second_approval(tmp_path):
@@ -91,7 +96,7 @@ def test_discovery_uses_clipboard_capture_instead_of_visual_transcription(tmp_pa
     outcome = asyncio.run(system.discover_jobs())
 
     tools = {getattr(item, "name", "") for item in captured["agent"].tools}
-    assert "screen_job_title" in tools
+    assert "screen_visible_job_titles" in tools
     assert "record_copied_job" in tools
     assert "record_discovered_job" not in tools
     assert outcome.discovered == 0
@@ -149,3 +154,52 @@ def test_analysis_receives_one_compact_job_text_payload(tmp_path, monkeypatch):
     assert "fingerprint" not in payload["job"]
     assert "discovered_at" not in payload["job"]
     assert "\n" not in captured["input"]
+
+
+def test_analysis_ignores_out_of_range_model_evidence_paths(tmp_path, monkeypatch):
+    repository = ApplicationRepository(tmp_path / "applications.db")
+    job, _ = repository.add_job(
+        JobCreate(employer="Example", title="Developer", posting_text="Build Python services.")
+    )
+    profile_path = tmp_path / "candidate_profile.json"
+    preferences_path = tmp_path / "preferences.json"
+    save_profile(
+        CandidateProfile.model_validate({"facts": {"skills": ["Python"]}}), profile_path
+    )
+    save_preferences(JobPreferences(), preferences_path)
+
+    class FakeResult:
+        @staticmethod
+        def final_output_as(_output_type):
+            return JobAnalysis(
+                overall_match=80,
+                recommendation="REVIEW",
+                required_skills=["Python"],
+                evidence=[
+                    MatchEvidence(
+                        requirement="Python",
+                        assessment="MATCH",
+                        evidence=["Claimed project technology"],
+                        profile_paths=["facts.projects[0].technologies[8]"],
+                    )
+                ],
+            )
+
+    async def fake_run(*_args, **_kwargs):
+        return FakeResult()
+
+    monkeypatch.setattr("backend.agents.orchestrator.Runner.run", fake_run)
+    system = JobApplicationSystem(
+        AppSettings(
+            candidate_profile_path=str(profile_path),
+            preferences_path=str(preferences_path),
+        ),
+        repository,
+        computer_factory=RecordingComputer,
+    )
+
+    analysis = asyncio.run(system.analyze_job(job.id))
+
+    assert analysis.recommendation == "REVIEW"
+    assert analysis.matched_skills == ["Python"]
+    assert analysis.evidence[0].profile_paths == ["facts.skills[0]"]

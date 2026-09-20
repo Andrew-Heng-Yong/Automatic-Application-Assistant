@@ -142,6 +142,7 @@ def test_catalog_includes_document_and_application_safety_nodes():
     assert {
         NodeKind.WRITE_SAVE_PDF,
         NodeKind.RECORD_RESULT,
+        NodeKind.ANSWER_QUESTION,
         NodeKind.UPLOAD_DOCUMENT,
         NodeKind.REQUEST_USER,
         NodeKind.REVIEW_APPLICATION,
@@ -153,11 +154,20 @@ def test_catalog_includes_document_and_application_safety_nodes():
 def test_application_agent_starts_at_application_entry_and_hands_queue_back(tmp_path):
     store = WorkflowKnowledgeStore(tmp_path / "workflow.json")
     queue_entry = _node("Read title", NodeKind.READ_ITEM, "Read one title.")
+    next_listing = _node(
+        "Next listing",
+        NodeKind.NAVIGATE,
+        "Move to the next listing.",
+        target="The next unprocessed job-title row.",
+        action_details="Return to the queue and move to the next row.",
+        success_criteria="A different unprocessed title is visible.",
+        routes=[NodeRoute(outcome="next", target_node_id=queue_entry.id)],
+    )
     verify = _node(
         "Verify submission",
         NodeKind.VERIFY_RESULT,
         "Verify visible confirmation.",
-        routes=[NodeRoute(outcome="confirmed", target_node_id=queue_entry.id)],
+        routes=[NodeRoute(outcome="confirmed", target_node_id=next_listing.id)],
     )
     prepare = _node(
         "Prepare application",
@@ -172,7 +182,7 @@ def test_application_agent_starts_at_application_entry_and_hands_queue_back(tmp_
         WorkflowKnowledge(
             entry_node_id=queue_entry.id,
             application_entry_node_id=prepare.id,
-            nodes=[queue_entry, prepare, verify],
+            nodes=[queue_entry, next_listing, prepare, verify],
         )
     )
 

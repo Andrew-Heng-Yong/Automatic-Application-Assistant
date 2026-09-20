@@ -17,6 +17,7 @@ class NodeKind(StrEnum):
     READ_ITEM = "read_item"
     CLICK_ITEM = "click_item"
     COPY_ITEM = "copy_item"
+    ANSWER_QUESTION = "answer_question"
     ENTER_TEXT = "enter_text"
     SELECT_OPTION = "select_option"
     UPLOAD_DOCUMENT = "upload_document"
@@ -177,6 +178,7 @@ class WorkflowKnowledgeStore:
         knowledge = self.load()
         active_entry = knowledge.application_entry_node_id or knowledge.entry_node_id
         active_ids = self._application_node_ids(knowledge, active_entry)
+        queue_boundary_ids = self._queue_boundary_node_ids(knowledge, active_entry)
         return json.dumps(
             {
                 "available": bool(knowledge.nodes),
@@ -202,7 +204,7 @@ class WorkflowKnowledgeStore:
                                 if route.target_node_id in active_ids
                                 else "",
                                 "handoff": "queue_controller"
-                                if route.target_node_id == knowledge.entry_node_id
+                                if route.target_node_id in queue_boundary_ids
                                 and route.target_node_id not in active_ids
                                 else "",
                             }
@@ -239,13 +241,16 @@ class WorkflowKnowledgeStore:
         if not knowledge.application_entry_node_id:
             return {node.id for node in knowledge.nodes}
         by_id = {node.id: node for node in knowledge.nodes}
+        queue_boundary_ids = WorkflowKnowledgeStore._queue_boundary_node_ids(
+            knowledge, active_entry
+        )
         found: set[str] = set()
         pending = [active_entry]
         while pending:
             node_id = pending.pop()
             if node_id in found:
                 continue
-            if node_id == knowledge.entry_node_id and node_id != active_entry:
+            if node_id in queue_boundary_ids and node_id != active_entry:
                 continue
             node = by_id.get(node_id)
             if node is None:
@@ -253,6 +258,23 @@ class WorkflowKnowledgeStore:
             found.add(node_id)
             pending.extend(route.target_node_id for route in node.routes if route.target_node_id)
         return found
+
+    @staticmethod
+    def _queue_boundary_node_ids(
+        knowledge: WorkflowKnowledge, active_entry: str
+    ) -> set[str]:
+        if not knowledge.application_entry_node_id:
+            return set()
+        boundary_ids = {knowledge.entry_node_id}
+        boundary_ids.update(
+            node.id
+            for node in knowledge.nodes
+            if node.id != active_entry
+            and any(
+                route.target_node_id == knowledge.entry_node_id for route in node.routes
+            )
+        )
+        return boundary_ids
 
     def example_image_data_url(self, node_id: str, example_id: str) -> str:
         knowledge = self.load()

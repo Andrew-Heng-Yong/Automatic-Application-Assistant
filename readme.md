@@ -36,8 +36,10 @@ document metadata, cover-letter generation, approvals, and durable SQLite state.
   or deleting files from disk.
 - Selects the most relevant existing resume and relevant supporting documents.
 - Maps local document paths to existing WaterlooWorks display names to avoid re-uploading.
-- Provides form/table editors for preferences, document mappings, cover-letter settings,
-  and approved pre-screening answers.
+- Provides editors for personal information, preferences, document mappings, cover-letter
+  settings, and approved pre-screening answers.
+- Can send a user-selected resume to the configured OpenAI model and place structured personal
+  information, candidate facts, and preference suggestions into editable fields for review.
 - Reuses an approved pre-screening answer only when its normalized question matches;
   otherwise the application pauses instead of guessing.
 - Generates a provenance-checked PDF cover letter only when the posting requires one.
@@ -49,9 +51,9 @@ document metadata, cover-letter generation, approvals, and durable SQLite state.
 ## Setup
 
 1. Use Python 3.11 or newer and install `requirements.txt` in a virtual environment.
-2. In **Pre-screening answers**, add any approved answers and save. This creates the local
-   `candidate_profile.json` when it is missing. Candidate identity is not stored or validated;
-   the agent pauses when an application asks for information without an approved answer.
+2. In **Preferences and personal info**, enter personal application information manually or
+   choose **Auto-fill from resume with AI…**, review the extracted values, and save. This data
+   is stored locally in `candidate_profile.json`.
 3. Create the private document directories and put your files beneath:
 
    ```text
@@ -72,8 +74,9 @@ document metadata, cover-letter generation, approvals, and durable SQLite state.
    name when known, and save. For Other files, choose **Send if necessary** to attach only when
    explicitly requested, or **Send if it helps the application** to permit relevant supporting
    material even when it is optional.
-7. Configure the form in **Preferences** and edit the prompt in **Cover-letter settings**.
-   Optionally build and save application guidance in **Workflow knowledge**.
+7. Configure the job-preference fields in **Preferences and personal info** and edit the prompt
+   in **Cover-letter settings**. Optionally build and save application guidance in
+   **Workflow knowledge**.
 8. Sign in to WaterlooWorks manually in a visible browser and leave it ready. The current
    local harness controls the primary Windows desktop.
 
@@ -91,7 +94,7 @@ Use **Workflow knowledge** to describe how an already-authorized application sho
 completed without recording or watching your actions. Its light visual canvas shows draggable
 node cards and curved route connections; double-click a node to edit its details. Add nodes,
 connect route outcomes, choose one entry node, and save the graph. Major functions include navigate, read, click,
-copy, enter text, select an option, upload a document, write and save as PDF, wait, decide,
+copy, answer a page of questions, enter text, select an option, upload a document, write and save as PDF, wait, decide,
 request user input, review, approval-gated submission, and verify the result.
 
 Every node accepts any number of natural-language examples and optional images. Decision

@@ -8,7 +8,11 @@ import pytest
 from agents.tool_context import ToolContext
 
 from backend.agents.control import AgentControl, AgentStoppedError, ControlHooks, ControlledComputer
-from backend.agents.orchestrator import JobApplicationSystem, RunUpdate
+from backend.agents.orchestrator import (
+    JobApplicationSystem,
+    RunUpdate,
+    _repair_saved_computer_calls,
+)
 from backend.computer import RecordingComputer
 from backend.domain import (
     ApplicationDecision,
@@ -145,6 +149,78 @@ def test_passing_analysis_starts_application_before_scanning_another_job(system,
         "analyze",
         ("prepare", job.id, ApprovalPolicy.APPROVE_THEN_SUBMIT),
     ]
+
+
+def test_active_queue_adopts_auto_submission_and_approves_pending_final_step(
+    system, monkeypatch
+):
+    job = add_job(system)
+    mark_review(system, job)
+    system.repository.decide(
+        job.id, ApplicationDecision.APPLY, ApprovalPolicy.APPROVE_THEN_SUBMIT
+    )
+    for status in (
+        ApplicationStatus.PREPARING,
+        ApplicationStatus.APPLYING,
+        ApplicationStatus.READY_TO_SUBMIT,
+    ):
+        system.repository.transition(job.id, status)
+    question = PendingQuestion(
+        kind=QuestionKind.SUBMISSION_APPROVAL_REQUIRED,
+        tool_name="request_final_submission",
+        question="Approve final submission?",
+    )
+    system.repository.save_run_state(job.id, "saved SDK state", question)
+    system.repository.save_workflow(
+        {
+            "active": True,
+            "current_job_id": job.id,
+            "policy": ApprovalPolicy.APPROVE_THEN_SUBMIT.value,
+            "remaining": 1,
+        }
+    )
+    resumed = []
+
+    async def resume(job_id, *, response="", approve=True):
+        resumed.append((job_id, response, approve))
+        for status in (
+            ApplicationStatus.APPLYING,
+            ApplicationStatus.SUBMITTING,
+            ApplicationStatus.SUBMITTED,
+        ):
+            system.repository.transition(job_id, status)
+        return RunUpdate(job_id, ApplicationStatus.SUBMITTED, "Submitted")
+
+    monkeypatch.setattr(system, "resume_application", resume)
+
+    asyncio.run(system.run_workflow(ApprovalPolicy.APPLY_AUTHORIZES_SUBMISSION))
+
+    assert resumed == [(job.id, "", True)]
+    assert (
+        system.repository.workflow()["policy"]
+        == ApprovalPolicy.APPLY_AUTHORIZES_SUBMISSION.value
+    )
+
+
+def test_saved_computer_calls_are_repaired_for_sdk_resume():
+    state = {
+        "model_responses": [
+            {
+                "output": [
+                    {"type": "computer_call", "id": "one"},
+                    {
+                        "type": "computer_call",
+                        "id": "two",
+                        "pending_safety_checks": [{"id": "check"}],
+                    },
+                ]
+            }
+        ]
+    }
+
+    assert _repair_saved_computer_calls(state) == 1
+    assert state["model_responses"][0]["output"][0]["pending_safety_checks"] == []
+    assert _repair_saved_computer_calls(state) == 0
 
 
 def test_jobs_rejected_by_old_analysis_rules_are_reanalyzed_once(system, monkeypatch):
@@ -351,8 +427,16 @@ def test_discovery_continues_after_title_skip_summary(system, monkeypatch):
         if len(inputs) == 1:
             await invoke(
                 agent,
-                "screen_job_title",
-                {"title": "Sales assistant", "employer": "Example", "waterlooworks_id": "1"},
+                "screen_visible_job_titles",
+                {
+                    "listings": [
+                        {
+                            "title": "Sales assistant",
+                            "employer": "Example",
+                            "waterlooworks_id": "1",
+                        }
+                    ]
+                },
             )
             return SimpleNamespace(
                 to_input_list=lambda: [{"role": "assistant", "content": "Skipped one listing."}]
@@ -371,6 +455,44 @@ def test_discovery_continues_after_title_skip_summary(system, monkeypatch):
     assert outcome.exhausted is True
     assert outcome.title_filtered_out == 1
     assert "Reached the end" in outcome.message
+
+
+def test_visible_applied_checkmark_is_filtered_before_opening(system, monkeypatch):
+    async def invoke(agent, name, arguments):
+        tool = next(item for item in agent.tools if getattr(item, "name", "") == name)
+        params = json.dumps(arguments)
+        context = ToolContext(
+            context=None, tool_name=name, tool_call_id="test", tool_arguments=params
+        )
+        return await tool.on_invoke_tool(context, params)
+
+    async def fake_run(agent, *_args, **_kwargs):
+        raw_result = await invoke(
+            agent,
+            "screen_visible_job_titles",
+            {
+                "listings": [
+                    {
+                        "title": "Robotics Sensing - Software Developer",
+                        "employer": "Example",
+                        "waterlooworks_id": "123",
+                        "already_applied": True,
+                    }
+                ]
+            },
+        )
+        result = json.loads(raw_result)
+        assert result["results"][0]["decision"] == "SKIP"
+        assert "green checkmark" in result["results"][0]["reason"]
+        await invoke(agent, "finish_discovery", {})
+        return object()
+
+    monkeypatch.setattr("backend.agents.orchestrator.Runner.run", fake_run)
+
+    outcome = asyncio.run(system.discover_jobs())
+
+    assert outcome.exhausted is True
+    assert outcome.title_filtered_out == 1
 
 
 def test_discovery_unproductive_returns_are_bounded_and_actionable(system, monkeypatch):
@@ -586,6 +708,69 @@ def test_retry_failed_preparation_reauthorizes_without_recursion(system, monkeyp
     monkeypatch.setattr(system, "start_application", start)
     result = asyncio.run(system.retry_application(job.id))
     assert result.message == "Restarted preparation"
+
+
+def test_submitted_outcome_accepts_matching_saved_visible_confirmation(system):
+    job = add_job(system, "489345")
+    mark_review(system, job)
+    system.repository.decide(
+        job.id, ApplicationDecision.APPLY, ApprovalPolicy.APPLY_AUTHORIZES_SUBMISSION
+    )
+    for status in (ApplicationStatus.PREPARING, ApplicationStatus.APPLYING):
+        system.repository.transition(job.id, status)
+    system.repository.update_progress(
+        job.id,
+        "application_status_checked",
+        "complete",
+        "Authorized WaterlooWorks row 489345 visibly shows Application Submitted.",
+    )
+
+    class SubmittedResult:
+        interruptions = ()
+
+        @staticmethod
+        def final_output_as(_output_type):
+            return ApplicationOutcome(status="SUBMITTED", message="Application submitted")
+
+    update = system._handle_result(job.id, SubmittedResult())
+
+    assert update.status == ApplicationStatus.SUBMITTED
+    assert system.repository.get_job(job.id).status == ApplicationStatus.SUBMITTED
+    assert json.loads(system.repository.application(job.id)["application_result"])[
+        "reference"
+    ] == "saved_visible_progress"
+
+
+def test_retry_recovers_failed_job_from_matching_saved_submission_confirmation(
+    system, monkeypatch
+):
+    job = add_job(system, "489345")
+    mark_review(system, job)
+    system.repository.decide(
+        job.id, ApplicationDecision.APPLY, ApprovalPolicy.APPLY_AUTHORIZES_SUBMISSION
+    )
+    for status in (
+        ApplicationStatus.PREPARING,
+        ApplicationStatus.APPLYING,
+        ApplicationStatus.FAILED,
+    ):
+        system.repository.transition(job.id, status)
+    system.repository.update_progress(
+        job.id,
+        "application_status_checked",
+        "complete",
+        "WaterlooWorks row 489345 shows check_circle and Application Submitted.",
+    )
+
+    async def forbidden_run(*_args, **_kwargs):
+        pytest.fail("Saved visible confirmation should avoid another browser run")
+
+    monkeypatch.setattr("backend.agents.orchestrator.Runner.run", forbidden_run)
+
+    update = asyncio.run(system.retry_application(job.id))
+
+    assert update.status == ApplicationStatus.SUBMITTED
+    assert system.repository.get_job(job.id).status == ApplicationStatus.SUBMITTED
 
 
 def test_existing_unfinished_application_takes_priority_over_unanalyzed_jobs(system):

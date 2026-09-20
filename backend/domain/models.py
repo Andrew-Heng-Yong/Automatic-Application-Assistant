@@ -87,7 +87,22 @@ class ScreeningAnswer(BaseModel):
     notes: str = ""
 
 
+class PersonalInfo(BaseModel):
+    full_name: str = ""
+    email: str = ""
+    phone: str = ""
+    address: str = ""
+    city: str = ""
+    province_or_state: str = ""
+    postal_or_zip_code: str = ""
+    country: str = ""
+    linkedin_url: str = ""
+    github_url: str = ""
+    portfolio_url: str = ""
+
+
 class CandidateFacts(BaseModel):
+    personal_info: PersonalInfo = Field(default_factory=PersonalInfo)
     education: list[Education] = Field(default_factory=list)
     employment: list[Experience] = Field(default_factory=list)
     projects: list[Project] = Field(default_factory=list)
@@ -111,7 +126,7 @@ class CandidateFacts(BaseModel):
 
 
 class CandidateProfile(BaseModel):
-    schema_version: int = 2
+    schema_version: int = 3
     facts: CandidateFacts = Field(default_factory=CandidateFacts)
 
     @model_validator(mode="before")
@@ -125,6 +140,11 @@ class CandidateProfile(BaseModel):
             migrated["facts"] = facts
             return migrated
         return value
+
+    @model_validator(mode="after")
+    def use_current_schema_version(self) -> CandidateProfile:
+        self.schema_version = 3
+        return self
 
 
 class JobPreferences(BaseModel):

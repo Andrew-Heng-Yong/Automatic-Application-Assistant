@@ -21,6 +21,7 @@ NODE_COLORS = {
     NodeKind.READ_ITEM: "#bee3ec",
     NodeKind.CLICK_ITEM: "#c3d9ef",
     NodeKind.COPY_ITEM: "#c2d7ee",
+    NodeKind.ANSWER_QUESTION: "#cae0f2",
     NodeKind.ENTER_TEXT: "#d3def0",
     NodeKind.SELECT_OPTION: "#dedaf3",
     NodeKind.UPLOAD_DOCUMENT: "#f2d5ae",
@@ -39,6 +40,7 @@ FUNCTION_LABELS = {
     NodeKind.READ_ITEM: "READ",
     NodeKind.CLICK_ITEM: "CLICK",
     NodeKind.COPY_ITEM: "COPY",
+    NodeKind.ANSWER_QUESTION: "ANSWER",
     NodeKind.ENTER_TEXT: "ENTER TEXT",
     NodeKind.SELECT_OPTION: "SELECT",
     NodeKind.UPLOAD_DOCUMENT: "UPLOAD",
@@ -417,9 +419,12 @@ class WorkflowGraphScene(QGraphicsScene):
     node_moved = Signal(str, float, float)
     connection_requested = Signal(str, int, str)
 
+    HORIZONTAL_MARGIN = 2400.0
+    VERTICAL_MARGIN = 1600.0
+
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
-        self.setSceneRect(-5000.0, -5000.0, 10000.0, 10000.0)
+        self.setSceneRect(-2400.0, -1600.0, 4800.0, 3200.0)
         self.node_items: dict[str, WorkflowNodeItem] = {}
         self.edges: list[WorkflowEdgeItem] = []
         self.connection_source: tuple[WorkflowNodeItem, int] | None = None
@@ -458,6 +463,7 @@ class WorkflowGraphScene(QGraphicsScene):
                     edge = WorkflowEdgeItem(source, index, target, lane=index)
                     self.addItem(edge)
                     self.edges.append(edge)
+        self.reset_navigation_bounds()
         if selected_id in self.node_items:
             self.node_items[selected_id].setSelected(True)
 
@@ -471,6 +477,34 @@ class WorkflowGraphScene(QGraphicsScene):
         for edge in self.edges:
             if edge.source is node or edge.target is node:
                 edge.update_path()
+        self.ensure_navigation_space(node.sceneBoundingRect())
+
+    def reset_navigation_bounds(self) -> None:
+        if not self.node_items:
+            self.setSceneRect(-2400.0, -1600.0, 4800.0, 3200.0)
+            return
+        items = iter(self.node_items.values())
+        bounds = next(items).sceneBoundingRect()
+        for item in items:
+            bounds = bounds.united(item.sceneBoundingRect())
+        self.setSceneRect(
+            bounds.adjusted(
+                -self.HORIZONTAL_MARGIN,
+                -self.VERTICAL_MARGIN,
+                self.HORIZONTAL_MARGIN,
+                self.VERTICAL_MARGIN,
+            )
+        )
+
+    def ensure_navigation_space(self, bounds: QRectF) -> None:
+        padded = bounds.adjusted(
+            -self.HORIZONTAL_MARGIN,
+            -self.VERTICAL_MARGIN,
+            self.HORIZONTAL_MARGIN,
+            self.VERTICAL_MARGIN,
+        )
+        if not self.sceneRect().contains(padded):
+            self.setSceneRect(self.sceneRect().united(padded))
 
     def begin_connection(self, source: WorkflowNodeItem, route_index: int) -> None:
         self.cancel_connection()
@@ -563,6 +597,7 @@ class WorkflowGraphView(QGraphicsView):
 
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
+        self._expanding_navigation_area = False
         self.graph_scene = WorkflowGraphScene(self)
         self.setScene(self.graph_scene)
         self.setRenderHints(QPainter.RenderHint.Antialiasing | QPainter.RenderHint.TextAntialiasing)
@@ -572,6 +607,36 @@ class WorkflowGraphView(QGraphicsView):
         self.setResizeAnchor(QGraphicsView.ViewportAnchor.AnchorViewCenter)
         self.setMinimumHeight(420)
         self.setStyleSheet("QGraphicsView { border: 1px solid #cfd4da; background: #f7f8fa; }")
+
+    def scrollContentsBy(self, dx: int, dy: int) -> None:
+        super().scrollContentsBy(dx, dy)
+        self._expand_navigation_area()
+
+    def _expand_navigation_area(self) -> None:
+        if self._expanding_navigation_area:
+            return
+        visible = self.mapToScene(self.viewport().rect()).boundingRect()
+        current = self.graph_scene.sceneRect()
+        horizontal_growth = max(2400.0, visible.width() * 2.0)
+        vertical_growth = max(1600.0, visible.height() * 2.0)
+        horizontal_trigger = max(400.0, visible.width() * 0.5)
+        vertical_trigger = max(300.0, visible.height() * 0.5)
+        expanded = QRectF(current)
+        if visible.right() >= current.right() - horizontal_trigger:
+            expanded.setRight(current.right() + horizontal_growth)
+        if visible.left() <= current.left() + horizontal_trigger:
+            expanded.setLeft(current.left() - horizontal_growth)
+        if visible.bottom() >= current.bottom() - vertical_trigger:
+            expanded.setBottom(current.bottom() + vertical_growth)
+        if visible.top() <= current.top() + vertical_trigger:
+            expanded.setTop(current.top() - vertical_growth)
+        if expanded == current:
+            return
+        self._expanding_navigation_area = True
+        try:
+            self.graph_scene.setSceneRect(expanded)
+        finally:
+            self._expanding_navigation_area = False
 
     def wheelEvent(self, event) -> None:
         delta = event.angleDelta().y() or event.pixelDelta().y()

@@ -37,6 +37,7 @@ KIND_LABELS: tuple[tuple[str, NodeKind], ...] = (
     ("Read item", NodeKind.READ_ITEM),
     ("Click item", NodeKind.CLICK_ITEM),
     ("Copy item", NodeKind.COPY_ITEM),
+    ("Answer question / choose option", NodeKind.ANSWER_QUESTION),
     ("Enter text", NodeKind.ENTER_TEXT),
     ("Select option", NodeKind.SELECT_OPTION),
     ("Upload / attach document", NodeKind.UPLOAD_DOCUMENT),
