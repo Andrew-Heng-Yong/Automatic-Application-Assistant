@@ -8,7 +8,7 @@ from collections.abc import Callable
 from datetime import datetime
 from typing import Any
 
-from PySide6.QtCore import QObject, Qt, QThread, QTimer, QUrl, Signal, Slot
+from PySide6.QtCore import QObject, QSignalBlocker, Qt, QThread, QTimer, QUrl, Signal, Slot
 from PySide6.QtGui import QCloseEvent, QDesktopServices
 from PySide6.QtWidgets import (
     QApplication,
@@ -40,6 +40,7 @@ from PySide6.QtWidgets import (
 from agent_monitor import AgentMonitor
 from backend.agents import AgentStoppedError, JobApplicationSystem, RunUpdate
 from backend.cover_letters import CoverLetterService
+from backend.diagnostics import get_logger, log_directory, redact_secrets
 from backend.discovery import import_job, parse_waterlooworks_text
 from backend.documents import DocumentManager
 from backend.domain import (
@@ -63,10 +64,12 @@ from backend.workflow_knowledge import WorkflowKnowledgeStore
 from workflow_knowledge_editor import WorkflowKnowledgeEditor
 
 MODEL_CHOICES = (
+    ("GPT-6 Luna", "gpt-6-luna"),
+    ("GPT-6.1 Sol", "gpt-6.1-sol"),
+    ("GPT-6 Astra", "gpt-6-astra"),
     ("GPT-5.6 Luna", "gpt-5.6-luna"),
     ("GPT-5.6 Terra", "gpt-5.6-terra"),
     ("GPT-5.6 Sol", "gpt-5.6-sol"),
-    ("GPT-6 Astra", "gpt-6-astra"),
 )
 MODEL_ALIASES = {"gpt-5.6": "gpt-5.6-sol"}
 APPROVAL_POLICY_CHOICES = (
@@ -90,9 +93,16 @@ class TaskWorker(QObject):
 
     @Slot()
     def run(self) -> None:
+        get_logger().info("Worker started; job=%s", self.job_id or "queue")
         try:
-            self.finished.emit(self.task(), self.job_id)
+            value = self.task()
+            get_logger().info("Worker completed; dispatching result to UI")
+            self.finished.emit(value, self.job_id)
         except Exception as exc:
+            if isinstance(exc, AgentStoppedError):
+                get_logger().info("Worker stopped by user")
+            else:
+                get_logger().exception("Worker failed; job=%s", self.job_id or "queue")
             self.failed.emit(exc, self.job_id)
 
 
@@ -143,7 +153,7 @@ class MainWindow(QMainWindow):
         self.monitor.skip_requested.connect(self.skip_current_agent)
         self.monitor.run_requested.connect(self.run_from_monitor)
         self.agent_status.connect(self._agent_status_changed)
-        self.agent_activity.connect(self.log)
+        self.agent_activity.connect(self._display_log)
         self._load_settings_widgets()
         self.refresh_jobs()
         if not os.environ.get("OPENAI_API_KEY"):
@@ -180,6 +190,8 @@ class MainWindow(QMainWindow):
         self.apply_button = QPushButton("APPLY")
         self.skip_button = QPushButton("SKIP")
         self.delete_job_button = QPushButton("DELETE")
+        self.clear_jobs_button = QPushButton("Clear all jobs")
+        self.clear_jobs_button.setToolTip("Clear every local job and its saved history.")
         self.details_button = QPushButton("DETAILS")
         self.resume_button = QPushButton("Answer / Submit / Resume")
         self.retry_button = QPushButton("Retry current")
@@ -232,6 +244,7 @@ class MainWindow(QMainWindow):
         self.apply_button.clicked.connect(self.apply_selected)
         self.skip_button.clicked.connect(self.skip_selected)
         self.delete_job_button.clicked.connect(self.delete_selected_job)
+        self.clear_jobs_button.clicked.connect(self.clear_all_jobs)
         self.details_button.clicked.connect(self.show_selected_details)
         self.resume_button.clicked.connect(self.resume_selected)
         self.retry_button.clicked.connect(self.retry_current)
@@ -469,11 +482,14 @@ class MainWindow(QMainWindow):
     def _build_activity_tab(self) -> None:
         tab = QWidget()
         layout = QVBoxLayout(tab)
+        self.open_logs_button = QPushButton("Open log folder")
+        self.open_logs_button.clicked.connect(self.open_log_folder)
+        layout.addWidget(self.open_logs_button)
         self.logs = QPlainTextEdit()
         self.logs.setReadOnly(True)
         self.logs.setMaximumBlockCount(10000)
         self.logs.setPlaceholderText(
-            "Timestamped agent activity appears here while a run is in progress."
+            "Timestamped agent activity appears here. Persistent logs are saved in data/logs."
         )
         layout.addWidget(self.logs)
         self.tabs.addTab(tab, "Activity")
@@ -486,6 +502,7 @@ class MainWindow(QMainWindow):
             self.apply_button,
             self.skip_button,
             self.delete_job_button,
+            self.clear_jobs_button,
             self.details_button,
             self.resume_button,
             self.retry_button,
@@ -1080,38 +1097,39 @@ class MainWindow(QMainWindow):
         return job_id
 
     def refresh_jobs(self, select_job_id: str | None = None) -> None:
-        jobs = self.repository.list_jobs()
-        self.jobs_table.setRowCount(len(jobs))
-        target_row = -1
-        for row, job in enumerate(jobs):
-            try:
-                application = self.repository.application(job.id)
-            except KeyError:
-                application = {}
-            selected = application.get("selected_documents") or {}
-            values = [
-                job.status.value,
-                job.employer,
-                job.title,
-                job.location,
-                str(job.analysis.overall_match) if job.analysis else "—",
-                ", ".join(job.analysis.matched_skills) if job.analysis else "",
-                ", ".join(job.analysis.missing_skills) if job.analysis else "",
-                "Required" if job.cover_letter_required else "No",
-                selected.get("resume_id", ""),
-                ", ".join(selected.get("supporting_document_ids", [])),
-            ]
-            for column, value in enumerate(values):
-                item = QTableWidgetItem(value)
-                if column == 0:
-                    item.setData(Qt.UserRole, job.id)
-                self.jobs_table.setItem(row, column, item)
-            if select_job_id == job.id:
-                target_row = row
-        if target_row >= 0:
-            self.jobs_table.selectRow(target_row)
-        elif jobs and self.jobs_table.currentRow() < 0:
-            self.jobs_table.selectRow(0)
+        select_job_id = select_job_id or self.selected_job_id()
+        rows = self.repository.list_queue_jobs()
+        self.jobs_table.setUpdatesEnabled(False)
+        try:
+            with QSignalBlocker(self.jobs_table):
+                self.jobs_table.setRowCount(len(rows))
+                target_row = -1
+                for row, (job, selected) in enumerate(rows):
+                    values = [
+                        job.status.value,
+                        job.employer,
+                        job.title,
+                        job.location,
+                        str(job.analysis.overall_match) if job.analysis else "—",
+                        ", ".join(job.analysis.matched_skills) if job.analysis else "",
+                        ", ".join(job.analysis.missing_skills) if job.analysis else "",
+                        "Required" if job.cover_letter_required else "No",
+                        selected.get("resume_id", ""),
+                        ", ".join(selected.get("supporting_document_ids", [])),
+                    ]
+                    for column, value in enumerate(values):
+                        item = QTableWidgetItem(value)
+                        if column == 0:
+                            item.setData(Qt.UserRole, job.id)
+                        self.jobs_table.setItem(row, column, item)
+                    if select_job_id == job.id:
+                        target_row = row
+                if target_row >= 0:
+                    self.jobs_table.selectRow(target_row)
+                elif rows:
+                    self.jobs_table.selectRow(0)
+        finally:
+            self.jobs_table.setUpdatesEnabled(True)
         self.show_selected_details()
 
     def show_selected_details(self) -> None:
@@ -1147,7 +1165,7 @@ class MainWindow(QMainWindow):
                 ]
             )
         try:
-            application = self.repository.application(job_id)
+            application = self.repository.application(job_id, include_agent_state=False)
             if application["pending_question"]:
                 lines.extend(["Agent paused:", application["pending_question"]["question"], ""])
             if application.get("errors"):
@@ -1166,7 +1184,7 @@ class MainWindow(QMainWindow):
 
     def _show_progress(self, job_id: str) -> None:
         try:
-            application = self.repository.application(job_id)
+            application = self.repository.application(job_id, include_agent_state=False)
         except KeyError:
             self.progress_view.setPlainText("No application has been authorized for this job.")
             return
@@ -1267,6 +1285,37 @@ class MainWindow(QMainWindow):
             self.refresh_jobs()
         except Exception as exc:
             QMessageBox.warning(self, "Could not delete job", str(exc))
+
+    def clear_all_jobs(self) -> None:
+        if self._thread is not None:
+            QMessageBox.information(
+                self, "Agent busy", "Stop the agent and wait for it to finish before clearing jobs."
+            )
+            return
+        count = len(self.repository.list_jobs())
+        if not count:
+            QMessageBox.information(self, "Queue empty", "There are no jobs to clear.")
+            return
+        answer = QMessageBox.question(
+            self,
+            "Clear all jobs",
+            f"Permanently clear all {count} jobs from this application?\n\n"
+            "This removes every job, including completed jobs, together with its analysis, "
+            "application history, and agent session history. Saved queue progress is reset.\n\n"
+            "Your settings and document files are kept. WaterlooWorks applications are unchanged.\n\n"
+            "This cannot be undone.",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        if answer != QMessageBox.Yes:
+            return
+        try:
+            removed = self.system.clear_all_jobs_sync()
+            self.refresh_jobs()
+            self.monitor.finish("Queue cleared. Ready to start a new queue.")
+            self.log(f"Cleared all {removed} local jobs and reset queue progress.")
+        except Exception as exc:
+            QMessageBox.warning(self, "Could not clear all jobs", str(exc))
 
     def resume_selected(self) -> None:
         job_id = self.require_selected_job_id()
@@ -1430,6 +1479,7 @@ class MainWindow(QMainWindow):
 
     @Slot()
     def _task_cleanup(self) -> None:
+        get_logger().info("Worker thread finished; restoring UI controls")
         self.system.set_status_callback(None)
         self.system.control.set_activity_callback(None)
         if self._thread is not None:
@@ -1553,16 +1603,22 @@ class MainWindow(QMainWindow):
 
     @Slot(str)
     def log(self, message: str) -> None:
-        secrets = [os.environ.get("OPENAI_API_KEY", "")]
-        if hasattr(self, "api_key_edit"):
-            secrets.append(self.api_key_edit.text().strip())
-        for secret in secrets:
-            if secret:
-                message = message.replace(secret, "[REDACTED]")
-        message = re.sub(r"sk-[A-Za-z0-9_-]{8,}", "[REDACTED]", message)
+        message = redact_secrets(message, self.api_key_edit.text().strip())
+        get_logger().info(message)
+        self._display_log(message)
+
+    @Slot(str)
+    def _display_log(self, message: str) -> None:
+        message = redact_secrets(message, self.api_key_edit.text().strip())
         message = " ".join(message.split())
         self.logs.appendPlainText(f"[{datetime.now().astimezone().strftime('%H:%M:%S')}] {message}")
         self.statusBar().showMessage(message, 10000)
+
+    @Slot()
+    def open_log_folder(self) -> None:
+        directory = log_directory()
+        directory.mkdir(parents=True, exist_ok=True)
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(directory)))
 
 
 if __name__ == "__main__":

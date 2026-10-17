@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 from pathlib import Path
 
 from pydantic import BaseModel, Field
@@ -9,7 +10,34 @@ from pydantic import BaseModel, Field
 from backend.domain import ApprovalPolicy
 from backend.secrets import load_local_environment
 
-BASE_DIR = Path(__file__).resolve().parent.parent
+RESOURCE_DIR = Path(__file__).resolve().parent.parent
+
+
+def application_directory() -> Path:
+    """Keep editable files beside the EXE, outside PyInstaller's temporary bundle."""
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
+    return RESOURCE_DIR
+
+
+BASE_DIR = application_directory()
+
+
+def initialize_bundled_files() -> None:
+    """Seed first-run templates without replacing existing files or user edits."""
+    if not getattr(sys, "frozen", False):
+        return
+    for relative in ("prompts/cover_letter.md", "preferences.example.json"):
+        target = BASE_DIR / relative
+        if target.exists():
+            continue
+        content = (RESOURCE_DIR / relative).read_text(encoding="utf-8")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            with target.open("x", encoding="utf-8") as stream:
+                stream.write(content)
+        except FileExistsError:
+            pass  # Another launch created the file first.
 
 
 class AppSettings(BaseModel):
@@ -38,6 +66,7 @@ class AppSettings(BaseModel):
 
 
 def load_settings(path: str | Path | None = None) -> AppSettings:
+    initialize_bundled_files()
     load_local_environment(BASE_DIR / ".env")
     config_path = Path(path) if path else BASE_DIR / "app_config.json"
     raw = json.loads(config_path.read_text(encoding="utf-8")) if config_path.exists() else {}

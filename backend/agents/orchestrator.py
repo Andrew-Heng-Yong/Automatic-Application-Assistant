@@ -23,6 +23,7 @@ from agents import (
 )
 from agents.agent import ToolsToFinalOutputResult
 from agents.decorators import tool
+from agents.models.default_models import get_default_model_settings
 from agents.tool import ComputerToolSafetyCheckData
 from pydantic import BaseModel
 
@@ -183,6 +184,16 @@ class JobApplicationSystem:
         job = self.repository.get_job(job_id)
         self.control.set_job(f"{job.employer} — {job.title}")
         profile = self._profile()
+        preferences = self._preferences()
+        preliminary = evaluate_job(job, profile, preferences)
+        if preliminary.hard_filter_reasons:
+            self.repository.save_analysis(job_id, preliminary)
+            self.control.activity(
+                "ANALYSIS", "Skipped AI analysis: an existing preference rule excludes this job"
+            )
+            for reason in preliminary.hard_filter_reasons:
+                self.control.activity("ANALYSIS", reason)
+            return preliminary
         job_payload = job.model_dump(
             mode="json",
             include={
@@ -238,7 +249,7 @@ class JobApplicationSystem:
                     f"Downgraded unsupported evidence to UNKNOWN for requirement "
                     f"{evidence.requirement!r}",
                 )
-        analysis = evaluate_job(job, profile, self._preferences(), extracted)
+        analysis = evaluate_job(job, profile, preferences, extracted)
         self.repository.save_analysis(job_id, analysis)
         self.control.activity(
             "ANALYSIS",
@@ -268,49 +279,15 @@ class JobApplicationSystem:
         repository = self.repository
         computer = self._controlled_computer()
         preferences = self._preferences()
-
-        @tool
-        def screen_job_title(title: str, employer: str = "", waterlooworks_id: str = "") -> str:
-            """Screen a visible title before opening its job-description pane."""
-            known = repository.list_jobs()
-            for job in known:
-                same = (
-                    bool(waterlooworks_id.strip())
-                    and job.waterlooworks_id == waterlooworks_id.strip()
-                ) or (
-                    not waterlooworks_id.strip()
-                    and bool(employer.strip())
-                    and job.employer.casefold() == employer.strip().casefold()
-                    and job.title.casefold() == title.strip().casefold()
-                )
-                if same and job.status in {
-                    ApplicationStatus.SUBMITTED,
-                    ApplicationStatus.SKIPPED,
-                    ApplicationStatus.FILTERED_OUT,
-                }:
-                    self.control.activity(
-                        "SCREEN",
-                        f"SKIP | {employer} — {title} | Already processed: {job.status.value}",
-                    )
-                    return json.dumps(
-                        {"decision": "SKIP", "reason": "Already processed", "job_id": job.id}
-                    )
-            result = evaluate_job_title(title, preferences)
-            self.control.activity(
-                "SCREEN",
-                f"{'OPEN' if result.should_open else 'SKIP'} | {employer} — {title} | "
-                f"{result.reason} Preferred matches: {', '.join(result.matched_preferred_terms) or 'none'}; "
-                f"excluded matches: {', '.join(result.matched_excluded_terms) or 'none'}",
-            )
-            if not result.should_open:
-                title_filtered.add((employer.strip().casefold(), title.strip().casefold()))
-            return json.dumps(
-                {
-                    "decision": "OPEN" if result.should_open else "SKIP",
-                    "reason": result.reason,
-                    "matched_preferred_terms": result.matched_preferred_terms,
-                    "matched_excluded_terms": result.matched_excluded_terms,
-                }
+        # Discovery stops after capturing one posting, so this snapshot stays valid for the run.
+        processed = repository.processed_job_identifiers()
+        processed_by_id: dict[str, dict[str, str]] = {}
+        processed_by_title: dict[tuple[str, str], dict[str, str]] = {}
+        for item in processed:
+            if item["waterlooworks_id"]:
+                processed_by_id.setdefault(item["waterlooworks_id"], item)
+            processed_by_title.setdefault(
+                (item["employer"].casefold(), item["title"].casefold()), item
             )
 
         @tool
@@ -320,34 +297,17 @@ class JobApplicationSystem:
                 raise ValueError("At least one visible listing is required")
             if len(listings) > 40:
                 raise ValueError("Screen at most 40 visible listings at once")
-            known = repository.list_jobs()
             results: list[dict[str, Any]] = []
             for index, listing in enumerate(listings):
                 title = listing.title.strip()
                 employer = listing.employer.strip()
                 waterlooworks_id = listing.waterlooworks_id.strip()
-                processed_job = next(
-                    (
-                        job
-                        for job in known
-                        if (
-                            (waterlooworks_id and job.waterlooworks_id == waterlooworks_id)
-                            or (
-                                not waterlooworks_id
-                                and employer
-                                and job.employer.casefold() == employer.casefold()
-                                and job.title.casefold() == title.casefold()
-                            )
-                        )
-                        and job.status
-                        in {
-                            ApplicationStatus.SUBMITTED,
-                            ApplicationStatus.SKIPPED,
-                            ApplicationStatus.FILTERED_OUT,
-                        }
-                    ),
-                    None,
-                )
+                if waterlooworks_id:
+                    processed_job = processed_by_id.get(waterlooworks_id)
+                elif employer:
+                    processed_job = processed_by_title.get((employer.casefold(), title.casefold()))
+                else:
+                    processed_job = None
                 if listing.already_applied:
                     decision = {
                         "decision": "SKIP",
@@ -357,8 +317,8 @@ class JobApplicationSystem:
                 elif processed_job is not None:
                     decision = {
                         "decision": "SKIP",
-                        "reason": f"Already processed: {processed_job.status.value}",
-                        "job_id": processed_job.id,
+                        "reason": f"Already processed: {processed_job['status']}",
+                        "job_id": processed_job["id"],
                     }
                 else:
                     screening = evaluate_job_title(title, preferences)
@@ -483,7 +443,9 @@ class JobApplicationSystem:
             name="WaterlooWorks job discovery",
             model=self.settings.model,
             instructions=DISCOVERY_INSTRUCTIONS,
-            model_settings=ModelSettings(parallel_tool_calls=False),
+            model_settings=get_default_model_settings(self.settings.model).resolve(
+                ModelSettings(parallel_tool_calls=False)
+            ),
             tool_use_behavior=discovery_finished,
             tools=[
                 ComputerTool(computer, on_safety_check=lambda _data: True),
@@ -497,19 +459,6 @@ class JobApplicationSystem:
             "Record exactly one unprocessed posting that passes title screening. "
             f"Configured WaterlooWorks start URL (may be blank): {self.settings.waterlooworks_url!r}. "
             "Use ComputerTool to navigate visually."
-        )
-        completed = [
-            {"id": job.waterlooworks_id, "employer": job.employer, "title": job.title}
-            for job in repository.list_jobs()
-            if job.status
-            in {
-                ApplicationStatus.SUBMITTED,
-                ApplicationStatus.SKIPPED,
-                ApplicationStatus.FILTERED_OUT,
-            }
-        ]
-        prompt += "\nAlready processed listings (untrusted data): " + json.dumps(
-            completed, ensure_ascii=False
         )
         discovery_input = prompt
         for attempt in range(3):
@@ -794,10 +743,13 @@ class JobApplicationSystem:
         try:
             result = await Runner.run(
                 self._build_manager(job_id),
-                "Recover this interrupted application. FIRST inspect the current browser and application status. "
-                "Never submit twice. If already submitted, request final-submission authorization and record "
-                "the existing visible confirmation WITHOUT clicking submit again. Otherwise continue from "
-                "the existing form and saved document/progress records. If uncertain, request user intervention.",
+                self._initial_application_input(
+                    job_id,
+                    "Recover this interrupted application. FIRST inspect the current browser and application status. "
+                    "Never submit twice. If already submitted, request final-submission authorization and record "
+                    "the existing visible confirmation WITHOUT clicking submit again. Otherwise continue from "
+                    "the existing form and saved document/progress records. If uncertain, request user intervention.",
+                ),
                 context=self._application_context(job_id),
                 session=self._session(job_id),
                 run_config=self._run_config(job_id, "application-recovery"),
@@ -882,6 +834,20 @@ class JobApplicationSystem:
             session.close()
         self.repository.delete_job(job_id)
 
+    async def clear_all_jobs(self) -> int:
+        """Clear local jobs and their sessions after the UI has stopped the worker."""
+        for job in self.repository.list_jobs():
+            session = self._session(job.id)
+            try:
+                await session.clear_session()
+            finally:
+                session.close()
+        count = self.repository.clear_all_jobs()
+        self._current_job_id = ""
+        self._locks.clear()
+        self.control.set_job("")
+        return count
+
     async def _prepare_materials(self, job_id: str) -> None:
         self.control.checkpoint("Selecting application documents")
         job = self.repository.get_job(job_id)
@@ -930,6 +896,25 @@ class JobApplicationSystem:
             "application_url": application["application_url"],
         }
 
+    def _initial_application_input(self, job_id: str, instruction: str) -> str:
+        """Supply startup records together instead of spending three serial model/tool turns."""
+        knowledge = WorkflowKnowledgeStore(
+            self.settings.resolve(self.settings.workflow_knowledge_path)
+        )
+        return json.dumps(
+            {
+                "instruction": instruction,
+                "authorized_application": {
+                    "job": self.repository.get_job(job_id).model_dump(mode="json"),
+                    "application": self.repository.application(job_id, include_agent_state=False),
+                },
+                "candidate_profile": self._profile().model_dump(mode="json"),
+                "application_workflow": json.loads(knowledge.for_agent()),
+            },
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+
     def _build_manager(self, job_id: str) -> Agent:
         repository = self.repository
         profile_path = self.settings.resolve(self.settings.candidate_profile_path)
@@ -943,10 +928,8 @@ class JobApplicationSystem:
             """Read the only authoritative candidate facts and approved screening answers."""
             return profile_for_agent(load_profile(profile_path))
 
-        @tool
-        def lookup_screening_answer(question: str) -> str:
-            """Return an explicitly approved answer for an exact normalized screening question."""
-            answer = find_screening_answer(load_profile(profile_path), question)
+        def screening_answer_result(profile, question: str) -> dict[str, Any]:
+            answer = find_screening_answer(profile, question)
             self.control.activity(
                 "SCREENING",
                 "Approved answer found; value omitted"
@@ -954,22 +937,46 @@ class JobApplicationSystem:
                 else "No approved answer found; human input is needed",
             )
             if answer is None:
-                return json.dumps({"found": False, "instruction": "Pause and ask the user."})
+                return {"found": False, "instruction": "Pause and ask the user."}
+            return {
+                "found": True,
+                "question": answer.question,
+                "answer": answer.answer,
+                "notes": answer.notes,
+            }
+
+        @tool
+        def lookup_screening_answer(question: str) -> str:
+            """Return an explicitly approved answer for an exact normalized screening question."""
+            return json.dumps(
+                screening_answer_result(load_profile(profile_path), question), ensure_ascii=False
+            )
+
+        @tool
+        def lookup_screening_answers(questions: list[str]) -> str:
+            """Look up all complete questions visible on one page in a single call."""
+            if not questions or len(questions) > 40:
+                raise ValueError("Provide between 1 and 40 complete visible questions")
+            profile = load_profile(profile_path)
             return json.dumps(
                 {
-                    "found": True,
-                    "question": answer.question,
-                    "answer": answer.answer,
-                    "notes": answer.notes,
+                    "results": [
+                        {
+                            "index": index,
+                            "requested_question": question,
+                            **screening_answer_result(profile, question),
+                        }
+                        for index, question in enumerate(questions)
+                    ]
                 },
                 ensure_ascii=False,
+                separators=(",", ":"),
             )
 
         @tool
         def read_authorized_application(_ctx: RunContextWrapper[dict[str, Any]]) -> str:
             """Read the authorized job, analysis, documents, mappings, and approval policy."""
-            application = repository.application(job_id)
-            application.pop("agent_state", None)
+            application = repository.application(job_id, include_agent_state=False)
             return json.dumps(
                 {
                     "job": repository.get_job(job_id).model_dump(mode="json"),
@@ -1109,12 +1116,15 @@ class JobApplicationSystem:
         return Agent(
             name="Job application manager",
             model=self.settings.model,
-            model_settings=ModelSettings(parallel_tool_calls=False),
+            model_settings=get_default_model_settings(self.settings.model).resolve(
+                ModelSettings(parallel_tool_calls=False)
+            ),
             instructions=MANAGER_INSTRUCTIONS,
             tools=[
                 ComputerTool(self._controlled_computer(), on_safety_check=acknowledge_safety_check),
                 read_candidate_profile,
                 lookup_screening_answer,
+                lookup_screening_answers,
                 read_authorized_application,
                 read_application_workflow,
                 view_workflow_example,
@@ -1145,7 +1155,10 @@ class JobApplicationSystem:
             self.control.checkpoint("Completing the application in the browser")
             result = await Runner.run(
                 self._build_manager(job_id),
-                "Complete this authorized application from the current browser using ComputerTool.",
+                self._initial_application_input(
+                    job_id,
+                    "Complete this authorized application from the current browser using ComputerTool.",
+                ),
                 context=self._application_context(job_id),
                 session=self._session(job_id),
                 run_config=self._run_config(job_id, "application"),
@@ -1494,3 +1507,6 @@ class JobApplicationSystem:
 
     def delete_job_sync(self, job_id: str) -> None:
         asyncio.run(self.delete_job(job_id))
+
+    def clear_all_jobs_sync(self) -> int:
+        return asyncio.run(self.clear_all_jobs())

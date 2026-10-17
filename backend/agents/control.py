@@ -9,6 +9,8 @@ from typing import Any
 from agents import Computer, RunHooks
 from agents.computer import Button
 
+from backend.diagnostics import get_logger
+
 
 class AgentStoppedError(RuntimeError):
     """Raised when the user cooperatively stops the active agent operation."""
@@ -35,9 +37,11 @@ class AgentControl:
         self._activity_callback = callback
 
     def activity(self, category: str, message: str) -> None:
+        context = f"{self._job} | " if self._job else ""
+        entry = f"[{category}] {context}{message}"
+        get_logger().info(entry)
         if self._activity_callback is not None:
-            context = f"{self._job} | " if self._job else ""
-            self._activity_callback(f"[{category}] {context}{message}")
+            self._activity_callback(entry)
 
     def begin(self, status: str) -> None:
         self._stop.clear()

@@ -104,6 +104,61 @@ def test_delete_job_clears_its_agent_session(tmp_path):
     restored_session.close()
 
 
+def test_clear_all_jobs_clears_job_sessions_and_stopped_workflow(tmp_path):
+    settings = AppSettings(
+        database_path=str(tmp_path / "applications.db"),
+        agents_session_database_path=str(tmp_path / "sessions.db"),
+    )
+
+    def no_computer():
+        pytest.fail("Clearing local jobs must not operate the computer")
+
+    system = JobApplicationSystem(settings, computer_factory=no_computer)
+    jobs = [
+        system.repository.add_job(
+            JobCreate(employer="Example", title=f"Developer {number}", posting_text="Python")
+        )[0]
+        for number in range(2)
+    ]
+    for job in jobs:
+        session = system._session(job.id)
+        asyncio.run(session.add_items([{"role": "user", "content": "saved job history"}]))
+        session.close()
+    unrelated = SQLiteSession("unrelated-session", settings.agents_session_database_path)
+    asyncio.run(unrelated.add_items([{"role": "user", "content": "keep this history"}]))
+    system.repository.save_workflow({"active": True, "current_job_id": jobs[0].id})
+    system._current_job_id = jobs[0].id
+
+    assert system.clear_all_jobs_sync() == 2
+
+    assert system.repository.workflow() == {}
+    assert system.repository.list_jobs() == []
+    assert system._current_job_id == ""
+    for job in jobs:
+        session = system._session(job.id)
+        assert asyncio.run(session.get_items()) == []
+        session.close()
+    assert asyncio.run(unrelated.get_items()) == [{"role": "user", "content": "keep this history"}]
+    unrelated.close()
+
+
+def test_clear_jobs_keeps_records_if_session_cleanup_fails(tmp_path, monkeypatch):
+    system = JobApplicationSystem(AppSettings(database_path=str(tmp_path / "applications.db")))
+    job, _ = system.repository.add_job(
+        JobCreate(employer="Example", title="Developer", posting_text="Python")
+    )
+    system.repository.save_workflow({"active": True, "current_job_id": job.id})
+
+    def fail_session(_job_id):
+        raise OSError("Session database unavailable")
+
+    monkeypatch.setattr(system, "_session", fail_session)
+    with pytest.raises(OSError, match="unavailable"):
+        system.clear_all_jobs_sync()
+    assert system.repository.get_job(job.id).id == job.id
+    assert system.repository.workflow()["current_job_id"] == job.id
+
+
 def test_captcha_or_mfa_pause_is_persisted(tmp_path):
     repository = ApplicationRepository(tmp_path / "applications.db")
     job, _ = repository.add_job(

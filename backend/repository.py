@@ -196,6 +196,33 @@ class ApplicationRepository:
             rows = db.execute("SELECT * FROM jobs ORDER BY discovered_at DESC").fetchall()
         return [self._row_to_job(row) for row in rows]
 
+    def list_queue_jobs(self) -> list[tuple[Job, dict[str, Any]]]:
+        """Load queue rows and document labels without loading saved agent conversations."""
+        with self.connect() as db:
+            rows = db.execute(
+                "SELECT j.*, a.selected_documents_json FROM jobs AS j "
+                "LEFT JOIN applications AS a ON a.job_id = j.id "
+                "ORDER BY j.discovered_at DESC"
+            ).fetchall()
+        return [
+            (self._row_to_job(row), json.loads(row["selected_documents_json"] or "{}") or {})
+            for row in rows
+        ]
+
+    def processed_job_identifiers(self) -> list[dict[str, str]]:
+        """Return only the fields needed to recognize previously processed listings."""
+        with self.connect() as db:
+            rows = db.execute(
+                "SELECT id, waterlooworks_id, employer, title, status FROM jobs "
+                "WHERE status IN (?, ?, ?) ORDER BY discovered_at DESC",
+                (
+                    ApplicationStatus.SUBMITTED.value,
+                    ApplicationStatus.SKIPPED.value,
+                    ApplicationStatus.FILTERED_OUT.value,
+                ),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
     def workflow(self) -> dict[str, Any]:
         with self.connect() as db:
             row = db.execute("SELECT payload_json FROM workflow_state WHERE id = 1").fetchone()
@@ -214,6 +241,13 @@ class ApplicationRepository:
         with self.connect() as db:
             db.execute("DELETE FROM jobs WHERE id = ?", (job_id,))
         return job
+
+    def clear_all_jobs(self) -> int:
+        """Remove all job records and reset queue progress in one transaction."""
+        with self.connect() as db:
+            count = db.execute("DELETE FROM jobs").rowcount
+            db.execute("DELETE FROM workflow_state")
+        return count
 
     def save_analysis(self, job_id: str, analysis: JobAnalysis) -> None:
         target = ApplicationStatus(analysis.recommendation)
@@ -394,9 +428,22 @@ class ApplicationRepository:
         self._update_application(job_id, application_url=url)
         self.record_event(job_id, "APPLICATION_PAGE", {"url": url, "description": description})
 
-    def application(self, job_id: str) -> dict[str, Any]:
+    def application(self, job_id: str, *, include_agent_state: bool = True) -> dict[str, Any]:
+        columns = (
+            "*"
+            if include_agent_state
+            else (
+                "job_id, decision, decision_at, application_started_at, application_completed_at, "
+                "application_url, approval_policy, session_id, agent_state_version, "
+                "pending_question_json, application_result, selected_documents_json, "
+                "generated_cover_letter_path, cover_letter_status, uploaded_document_mappings_json, "
+                "progress_json, errors_json, updated_at"
+            )
+        )
         with self.connect() as db:
-            row = db.execute("SELECT * FROM applications WHERE job_id = ?", (job_id,)).fetchone()
+            row = db.execute(
+                f"SELECT {columns} FROM applications WHERE job_id = ?", (job_id,)
+            ).fetchone()
         if row is None:
             raise KeyError(f"No application for job: {job_id}")
         result = dict(row)

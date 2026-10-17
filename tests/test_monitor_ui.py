@@ -60,6 +60,106 @@ def test_monitor_stop_cancels_worker_and_restores_controls(window):
     assert "Stopped" in widget.monitor.status_label.text()
 
 
+def test_refresh_keeps_selection_and_loads_details_only_for_selected_job(window, monkeypatch):
+    from backend.domain import (
+        ApplicationDecision,
+        ApprovalPolicy,
+        DocumentSelection,
+        JobAnalysis,
+        JobCreate,
+    )
+
+    widget, _app = window
+    for index in range(12):
+        job, _ = widget.repository.add_job(
+            JobCreate(employer="Example", title=f"Developer {index}", posting_text="Python")
+        )
+    widget.repository.save_analysis(job.id, JobAnalysis(overall_match=80, recommendation="REVIEW"))
+    widget.repository.decide(job.id, ApplicationDecision.APPLY, ApprovalPolicy.APPROVE_THEN_SUBMIT)
+    widget.repository.save_document_selection(
+        job.id, DocumentSelection(resume_id="resume", supporting_document_ids=["transcript"])
+    )
+    widget.refresh_jobs(job.id)
+    widget.repository.add_job(JobCreate(employer="New", title="New job", posting_text="Python"))
+    reads = []
+    original = widget.repository.application
+
+    def application(job_id, *, include_agent_state=True):
+        reads.append((job_id, include_agent_state))
+        return original(job_id, include_agent_state=include_agent_state)
+
+    monkeypatch.setattr(widget.repository, "application", application)
+    widget.refresh_jobs()
+
+    assert widget.selected_job_id() == job.id
+    assert widget.jobs_table.rowCount() == 13
+    assert reads == [(job.id, False), (job.id, False)]
+    row = widget.jobs_table.currentRow()
+    assert widget.jobs_table.item(row, 8).text() == "resume"
+    assert widget.jobs_table.item(row, 9).text() == "transcript"
+    assert widget.jobs_table.updatesEnabled()
+    assert not widget.jobs_table.signalsBlocked()
+
+
+@pytest.mark.parametrize("confirm", [False, True])
+def test_clear_all_jobs_requires_confirmation_and_refreshes_queue(window, monkeypatch, confirm):
+    from PySide6.QtWidgets import QMessageBox
+
+    from backend.domain import JobCreate
+
+    widget, _app = window
+    for number in range(2):
+        job, _ = widget.repository.add_job(
+            JobCreate(employer="Example", title=f"Developer {number}", posting_text="Python")
+        )
+    widget.repository.save_workflow({"active": True, "current_job_id": job.id})
+    widget.refresh_jobs(job.id)
+
+    def question(_parent, title, message, buttons, default):
+        assert title == "Clear all jobs"
+        assert "all 2 jobs" in message
+        assert default == QMessageBox.No
+        return QMessageBox.Yes if confirm else QMessageBox.No
+
+    monkeypatch.setattr(QMessageBox, "question", question)
+    widget.clear_jobs_button.click()
+
+    assert len(widget.repository.list_jobs()) == (0 if confirm else 2)
+    assert widget.jobs_table.rowCount() == (0 if confirm else 2)
+    if confirm:
+        assert widget.repository.workflow() == {}
+        assert widget.details.toPlainText() == ""
+        assert widget.progress_view.toPlainText() == ""
+        assert "Queue cleared" in widget.monitor.status_label.text()
+    else:
+        assert widget.repository.workflow()["current_job_id"] == job.id
+
+
+def test_clear_all_jobs_is_blocked_while_worker_runs(window, monkeypatch):
+    from PySide6.QtWidgets import QMessageBox
+
+    from backend.domain import JobCreate
+
+    widget, app = window
+    job, _ = widget.repository.add_job(
+        JobCreate(employer="Example", title="Developer", posting_text="Python")
+    )
+    messages = []
+    monkeypatch.setattr(QMessageBox, "information", lambda *args: messages.append(args[1]))
+
+    async def waiting():
+        await asyncio.Event().wait()
+
+    widget.run_task("Test run", lambda: widget.system._run_sync("Waiting", waiting()), "")
+    assert not widget.clear_jobs_button.isEnabled()
+    widget.clear_all_jobs()
+    assert messages == ["Agent busy"]
+    assert widget.repository.get_job(job.id).id == job.id
+    widget.stop_agent()
+    process_until(app, lambda: widget._thread is None)
+    assert widget.clear_jobs_button.isEnabled()
+
+
 def test_empty_pre_screening_answers_save_without_candidate_identity(window):
     widget, _app = window
 
@@ -363,3 +463,50 @@ def test_background_activity_is_timestamped_and_redacts_api_keys(window, monkeyp
     assert "[REDACTED]" in output
     assert "[RUN] Operation finished in" in output
     assert all(line.startswith("[") and line[3] == ":" for line in output.splitlines())
+
+
+def test_queue_pause_with_saved_conversation_restores_responsive_controls(window):
+    from types import SimpleNamespace
+
+    from backend.domain import (
+        ApplicationDecision,
+        ApplicationStatus,
+        ApprovalPolicy,
+        JobAnalysis,
+        JobCreate,
+    )
+
+    widget, app = window
+    job, _ = widget.repository.add_job(
+        JobCreate(employer="Example", title="Developer", posting_text="Python")
+    )
+    widget.repository.save_analysis(job.id, JobAnalysis(overall_match=80, recommendation="REVIEW"))
+    widget.repository.decide(job.id, ApplicationDecision.APPLY, ApprovalPolicy.APPROVE_THEN_SUBMIT)
+    widget.repository.transition(job.id, ApplicationStatus.PREPARING)
+    widget.repository.transition(job.id, ApplicationStatus.APPLYING)
+    question = "What is your experience level with systems languages?"
+    result = SimpleNamespace(
+        interruptions=[
+            SimpleNamespace(
+                name="request_user_input",
+                arguments=json.dumps(
+                    {
+                        "question": question,
+                        "field_type": "single_choice",
+                        "choices": ["None", "Beginner", "Intermediate", "Expert"],
+                    }
+                ),
+            )
+        ],
+        to_state=lambda: SimpleNamespace(to_string=lambda: "synthetic-state" * 300_000),
+    )
+    widget.run_task("Queue pause", lambda: widget.system._handle_result(job.id, result), job.id)
+    process_until(app, lambda: widget._thread is None)
+    assert widget.repository.get_job(job.id).status == ApplicationStatus.WAITING_FOR_USER
+    assert widget.resume_button.isEnabled()
+    assert widget.monitor.run_button.isEnabled()
+    assert widget.open_logs_button.isEnabled()
+    assert question in widget.details.toPlainText()
+    widget.refresh_jobs(job.id)
+    app.processEvents()
+    assert widget.selected_job_id() == job.id

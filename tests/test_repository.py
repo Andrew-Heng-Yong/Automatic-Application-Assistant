@@ -95,6 +95,32 @@ def test_delete_job_cascades_only_its_local_records(tmp_path):
         )
 
 
+def test_clear_all_jobs_removes_history_resets_queue_and_allows_rediscovery(tmp_path):
+    path = tmp_path / "applications.db"
+    repository = ApplicationRepository(path)
+    letter = tmp_path / "cover_letter.pdf"
+    letter.write_bytes(b"saved document")
+    for number in ("123", "456"):
+        job, _ = repository.add_job(sample_job().model_copy(update={"waterlooworks_id": number}))
+        repository.save_analysis(job.id, sample_analysis())
+        repository.decide(job.id, ApplicationDecision.SKIP, ApprovalPolicy.APPROVE_THEN_SUBMIT)
+        repository.save_material(job.id, "cover_letter", "draft", file_path=str(letter))
+    repository.save_workflow({"active": True, "current_job_id": job.id})
+
+    assert repository.clear_all_jobs() == 2
+
+    restored = ApplicationRepository(path)
+    assert restored.list_jobs() == []
+    assert restored.workflow() == {}
+    with restored.connect() as db:
+        assert db.execute("SELECT COUNT(*) FROM applications").fetchone()[0] == 0
+        assert db.execute("SELECT COUNT(*) FROM materials").fetchone()[0] == 0
+        assert db.execute("SELECT COUNT(*) FROM application_events").fetchone()[0] == 0
+    assert letter.read_bytes() == b"saved document"
+    assert restored.clear_all_jobs() == 0
+    assert restored.add_job(sample_job())[1] is True
+
+
 def test_explicit_workflow_and_persistent_application_fields(tmp_path):
     path = tmp_path / "applications.db"
     repository = ApplicationRepository(path)

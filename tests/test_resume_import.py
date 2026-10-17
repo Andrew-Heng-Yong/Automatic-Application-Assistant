@@ -42,6 +42,9 @@ def test_resume_agent_sends_file_input_and_returns_structured_result(tmp_path, m
     assert file_item["filename"] == "resume.pdf"
     assert file_item["file_data"].startswith("data:application/pdf;base64,")
     assert captured["kwargs"]["max_turns"] == 1
+    assert captured["agent"].model_settings.store is False
+    assert captured["agent"].model_settings.reasoning.effort == "none"
+    assert captured["agent"].model_settings.verbosity == "low"
     assert result.source_filename == "resume.pdf"
     assert result.personal_info.full_name == "Alex Example"
     assert result.skills == ["Python", "Robotics"]

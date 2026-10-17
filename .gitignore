@@ -26,3 +26,8 @@ resume/
 generated_cover_letters/
 *.pem
 *.key
+# Windows packaging output and local build caches.
+/Application Assistant.exe
+/build/
+/dist/
+.ruff_cache/

@@ -34,6 +34,9 @@ document metadata, cover-letter generation, approvals, and durable SQLite state.
   manual mode presents it for APPLY/SKIP. SKIP never starts application Computer Use.
 - Permanently deletes a selected scanned job from local storage without changing WaterlooWorks
   or deleting files from disk.
+- **Clear all jobs** in **Job queue** removes every local job and its saved history, including
+  agent sessions, and resets queue progress after confirmation. Stop the agent first; settings,
+  document files, and WaterlooWorks applications are kept.
 - Selects the most relevant existing resume and relevant supporting documents.
 - Maps local document paths to existing WaterlooWorks display names to avoid re-uploading.
 - Provides editors for personal information, preferences, document mappings, cover-letter
@@ -49,6 +52,24 @@ document metadata, cover-letter generation, approvals, and durable SQLite state.
   `RunState`, results, errors, and an event log across restarts.
 
 ## Setup
+
+### Launch on Windows
+
+Double-click **Application Assistant.exe** in the project folder. The executable includes
+Python and the application's dependencies; no terminal or virtual-environment activation is
+needed. You can also create a Windows shortcut to this file. Allow a few seconds for startup.
+
+Keep the executable in this folder to use your existing settings, API key, documents, and
+saved jobs. All editable files and `data/` are resolved beside the executable, even when
+launched through a shortcut. The EXE does not contain your API key or personal data.
+Launching it opens the interface; the queue starts only when you choose **Start / Continue queue**.
+
+To move an existing installation, copy the executable together with `.env`, `app_config.json`,
+`candidate_profile.json`, `preferences.json`, `documents.json`, `prompts/`, and `data/` to a
+writable folder. Any absolute document paths may need updating. An EXE copied on its own
+starts a fresh installation and creates the default cover-letter prompt and preferences template.
+
+### Run from source
 
 1. Use Python 3.11 or newer and install `requirements.txt` in a virtual environment.
 2. In **Preferences and personal info**, enter personal application information manually or
@@ -163,6 +184,47 @@ usage, tool activity, queue transitions, and reasons for waiting or stopping. It
 latest 10,000 lines for the current app session. Model/tool content, copied descriptions, and
 typed answers are omitted from diagnostic events; configured API keys are redacted.
 
+Activity is also written immediately to `data/logs/application-<timestamp>-<pid>.log`
+beside the EXE, including worker errors with tracebacks, unhandled exceptions, and Qt
+warnings. Each run has its own files; an activity file rotates at 2 MB with three backups.
+Use **Activity → Open log folder** to find them after restarting. Logs are local files and
+are not uploaded automatically.
+
+`crash-<timestamp>-<pid>.log` captures fatal Python/native error stacks and thread stacks
+when the GUI event loop stops responding for 30 seconds. Ordinary API waiting in a worker
+does not trigger this watchdog while the interface remains responsive. A crash file with
+only its startup header means no fatal error or prolonged UI stall was captured in that run.
+If Windows forcibly closes the process before capture, its Event Viewer **Application** log
+may be the only record. A missing shutdown line in the activity log indicates an incomplete
+shutdown, but does not by itself identify the cause.
+
+## Queue performance
+
+The application supplies the current job, candidate profile, and workflow together when
+starting or retrying an application, removing three required setup tool round trips.
+Screening questions visible on one page can be looked up in a single batch; each answer
+still requires an exact normalized match to an approved stored answer. Existing hard
+preference exclusions run before AI analysis. A low preliminary score alone never skips
+analysis.
+
+Discovery loads a small index of processed jobs once per run, instead of repeatedly loading
+all postings or including the full processed-job list in model prompts. Queue refresh uses
+one joined query, excludes saved agent conversations, and preserves the selected job while
+updating the table. Computer agents and resume import retain the SDK's model-specific
+reasoning and verbosity defaults when applying their own settings. Browser actions remain
+serial and the configured submission approval policy still applies.
+
+To benchmark local queue data loading against the previous per-job-query path:
+
+```powershell
+python -m scripts.benchmark_queue --jobs 100 --iterations 9
+```
+
+The benchmark creates a temporary synthetic database; it does not read or change your queue.
+Use `--saved-state-bytes 200000` to simulate paused conversations. Timings cover database
+loading only, not rendering, API responses, or website navigation. The Activity tab's model
+request timings help distinguish these remaining sources of delay during real runs.
+
 ## Important files
 
 - `backend/agents/orchestrator.py`: analysis, discovery, application manager, SDK
@@ -179,6 +241,19 @@ typed answers are omitted from diagnostic events; configured API keys are redact
 - `backend/agents/control.py`: cooperative cancellation, pause checkpoints, and safe status updates.
 
 ## Validation
+
+To rebuild the Windows EXE after changing the code, install both `requirements.txt` and
+`requirements-build.txt` in your Windows Python environment, then run:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\build_windows.ps1
+```
+
+The script uses `.venv\Scripts\python.exe` by default (override with `-Python`), and writes
+`Application Assistant.exe` beside the source files. Close the EXE before rebuilding.
+Build files live under `build/` and are Git-ignored. The bundle uses
+[PyInstaller's executable-directory convention](https://pyinstaller.org/en/stable/runtime-information.html#using-sys-executable-and-sys-argv-0)
+to keep saved data outside its temporary extraction directory.
 
 ```powershell
 python -m ruff format --check .
